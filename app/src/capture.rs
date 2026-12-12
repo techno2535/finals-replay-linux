@@ -7,32 +7,48 @@
 //! chunk and detection mistakes never lose footage.
 
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, Sender};
+#[cfg(windows)]
+use crossbeam_channel::TrySendError;
 use parking_lot::Mutex;
+#[cfg(windows)]
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
 };
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
+#[cfg(windows)]
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
+#[cfg(windows)]
 use windows::core::Interface;
+#[cfg(windows)]
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
+#[cfg(windows)]
 use windows_capture::frame::Frame;
+#[cfg(windows)]
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 
 use crate::audio::AudioPacket;
+#[cfg(windows)]
 use crate::clock;
+#[cfg(windows)]
 use crate::encoder::{AUDIO_BLOCK, AUDIO_RATE, ChunkEncoder, EncoderConfig};
+#[cfg(windows)]
 use crate::encoder_hw::{HwEncoder, SendDevice};
 use crate::ocr::Image;
 use crate::session::ChunkRef;
 use crate::settings::{CaptureEngine, EncodePreset};
 
+#[cfg(windows)]
 const RING: usize = 16;
 const OCR_GRAB_INTERVAL_100NS: i64 = 3_300_000; // ~3 Hz
 
@@ -80,6 +96,7 @@ pub struct PerfSummary {
 }
 
 impl CaptureStats {
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn frame(&self, cb_us: u64, wait_us: u64, queue: u64) {
         self.frames.fetch_add(1, Ordering::Relaxed);
         self.cb_us_sum.fetch_add(cb_us, Ordering::Relaxed);
@@ -105,6 +122,7 @@ impl CaptureStats {
             dropped: self.dropped.load(Ordering::Relaxed),
         }
     }
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn reset(&self) {
         for a in [&self.frames, &self.cb_us_sum, &self.cb_us_max, &self.wait_us_sum, &self.wait_us_max, &self.queue_sum, &self.queue_max, &self.duplicated, &self.dropped] {
             a.store(0, Ordering::Relaxed);
@@ -121,14 +139,17 @@ impl PerfSummary {
     }
 }
 
+#[cfg(windows)]
 type Slot = (ID3D11Texture2D, IDirect3DSurface, crate::encoder::SlotFlag);
 
+#[cfg(windows)]
 /// The encoder behind the active chunk.
 pub enum Enc {
     Std(ChunkEncoder),
     Hw(HwEncoder),
 }
 
+#[cfg(windows)]
 impl Enc {
     pub fn cfg(&self) -> &EncoderConfig {
         match self {
@@ -266,6 +287,7 @@ impl Shared {
     }
 }
 
+#[cfg(windows)]
 struct Active {
     enc: Enc,
     file: String,
@@ -274,6 +296,7 @@ struct Active {
     audio_cursor: i64,
 }
 
+#[cfg(windows)]
 pub struct Capture {
     shared: Arc<Shared>,
     device: ID3D11Device,
@@ -295,16 +318,19 @@ pub struct Capture {
     fail_backoff_until: i64,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn out_size(src_w: u32, src_h: u32, target_h: u32) -> (u32, u32) {
     let h = target_h.min(src_h).max(2);
     let w = ((src_w as f64 * h as f64 / src_h.max(1) as f64) / 2.0).round() as u32 * 2;
     (w.max(2), h & !1)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn chunk_name() -> String {
     chrono::Local::now().format("%Y-%m-%d_%H-%M-%S%.3f").to_string().replace('.', "-") + ".mp4"
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn wants_hw(shared: &Shared, cfg: &RecordConfig) -> bool {
     cfg.engine == CaptureEngine::Hardware && !shared.hw_disabled.load(Ordering::Relaxed)
 }
@@ -324,6 +350,7 @@ pub fn disable_hw(shared: &Shared, why: &str) {
 // unplayable, that card and driver are remembered and Standard is used until
 // the driver changes or Hardware is chosen again.
 
+#[cfg(windows)]
 /// Identifies the graphics card and driver version.
 fn adapter_key(device: &ID3D11Device) -> String {
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -337,6 +364,7 @@ fn adapter_key(device: &ID3D11Device) -> String {
     }
 }
 
+#[cfg(windows)]
 /// The device can run Media Foundation's video processor and hardware
 /// encoders (it was created with D3D11_CREATE_DEVICE_VIDEO_SUPPORT). Some
 /// AMD drivers encode black or green frames from a device without it.
@@ -344,6 +372,7 @@ pub fn video_support(device: &ID3D11Device) -> bool {
     device.cast::<windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice>().is_ok()
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn driver_version(v: u64) -> String {
     format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
 }
@@ -390,6 +419,7 @@ fn check_hw_chunk(shared: &Shared, path: &std::path::Path) {
     }
 }
 
+#[cfg(windows)]
 fn make_encoder(shared: &Shared, device: &SendDevice, cfg: &RecordConfig, w: u32, h: u32) -> anyhow::Result<(Enc, String)> {
     let (ow, oh) = out_size(w, h, cfg.preset.height);
     let ecfg = EncoderConfig { src_width: w, src_height: h, out_width: ow, out_height: oh, fps: cfg.preset.fps, bitrate: cfg.preset.bitrate, audio: cfg.audio };
@@ -424,6 +454,7 @@ fn make_encoder(shared: &Shared, device: &SendDevice, cfg: &RecordConfig, w: u32
     Ok((Enc::Std(enc), name))
 }
 
+#[cfg(windows)]
 impl Capture {
     /// A frame had to be dropped: send the previous frame again in its place.
     /// The MP4 is written at a constant frame rate, so skipping a frame would
@@ -580,6 +611,7 @@ impl Capture {
     }
 }
 
+#[cfg(windows)]
 impl GraphicsCaptureApiHandler for Capture {
     type Flags = Arc<Shared>;
     type Error = anyhow::Error;
@@ -661,6 +693,7 @@ impl GraphicsCaptureApiHandler for Capture {
     }
 }
 
+#[cfg(windows)]
 impl Capture {
     /// The recording path of a frame. Ok(true) if the frame was handled by an
     /// active chunk (encoded, duplicated over or dropped), for the stats.
@@ -804,13 +837,25 @@ impl Capture {
 
 // SAFETY: the handler is created on and only used from the capture thread; the
 // D3D11 device/context and WinRT surfaces it holds are free-threaded.
+#[cfg(windows)]
 unsafe impl Send for Capture {}
 
+#[cfg(windows)]
 impl Drop for Capture {
     fn drop(&mut self) {
         self.finish_active();
     }
 }
+
+// The platform's window capture: `start` begins recording a window into
+// `Shared` (chunks, OCR frames, events) and the handle ends it.
+#[cfg(windows)]
+#[path = "windows/capture.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+#[path = "linux/capture.rs"]
+mod platform;
+pub use platform::*;
 
 #[cfg(test)]
 mod tests {
@@ -831,6 +876,7 @@ mod tests {
         assert_eq!(driver_version(0x0020_0000_2F01_0406), "32.0.12033.1030");
     }
 
+    #[cfg(windows)]
     #[test]
     fn capture_device_has_video_support() {
         // The patched windows-capture (app/vendor) creates its device with

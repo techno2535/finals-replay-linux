@@ -10,10 +10,17 @@
 //! of video per death.
 
 use crate::session::{ChunkRef, EventKind, EventStatus, Session};
-use anyhow::{Context, Result, anyhow};
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use anyhow::{Context, anyhow};
+use anyhow::Result;
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::*;
+#[cfg(windows)]
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+#[cfg(windows)]
 use windows::core::{GUID, HSTRING};
 
 /// How far before the logged time to look for the banner's first frame.
@@ -98,6 +105,7 @@ impl FrameView<'_> {
     }
 }
 
+#[cfg(windows)]
 /// A decoded footage file, read frame by frame in the decoder's own NV12
 /// (no colour conversion: only a few pixels per frame are looked at).
 pub(crate) struct Reader {
@@ -108,8 +116,10 @@ pub(crate) struct Reader {
     pitch: usize,
 }
 
+#[cfg(windows)]
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
+#[cfg(windows)]
 fn mf_start() -> Result<()> {
     use std::sync::OnceLock;
     static STARTED: OnceLock<bool> = OnceLock::new();
@@ -121,6 +131,7 @@ fn mf_start() -> Result<()> {
 }
 
 impl Reader {
+    #[cfg(windows)]
     pub fn open(path: &Path) -> Result<Self> {
         mf_start()?;
         unsafe {
@@ -143,6 +154,7 @@ impl Reader {
         }
     }
 
+    #[cfg(windows)]
     pub fn seek(&self, pos_ms: i64) -> Result<()> {
         unsafe {
             let v = PROPVARIANT::from(pos_ms.max(0) * 10_000);
@@ -163,6 +175,7 @@ impl Reader {
         .map(|o| o.map(|(t, v)| (t, v.unwrap_or(false))))
     }
 
+    #[cfg(windows)]
     /// Next frame: (time in the file in ms, what `look` made of it; None for
     /// an empty sample), or None at the end of the file.
     pub fn next_with<R>(&self, look: impl FnOnce(&FrameView) -> R) -> Result<Option<(i64, Option<R>)>> {
@@ -192,6 +205,14 @@ impl Reader {
         }
     }
 }
+
+/// The platform's decoder: `Reader` with `open`, `seek` and `next_with` (the
+/// Windows one is Media Foundation).
+#[cfg(target_os = "linux")]
+#[path = "linux/align.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+pub(crate) use platform::Reader;
 
 /// The banner over [from, to] (absolute ms), one entry per decoded frame.
 fn banner_series(chunks: &[(ChunkRef, PathBuf)], from: i64, to: i64) -> Vec<(i64, bool)> {
@@ -234,6 +255,12 @@ fn banner_start(series: &[(i64, bool)], t: i64) -> Option<i64> {
         } else if series[start].0 - ft > GAP_TOLERANCE_MS {
             break;
         }
+    }
+    // Up from the window's first frame: the banner began before it (the same
+    // death screen as an earlier death, read again late), so there is no
+    // start to find. Moving to the window's edge would be a made-up time.
+    if start == 0 {
+        return None;
     }
     Some(series[start].0)
 }
@@ -313,5 +340,16 @@ mod tests {
         assert_eq!(banner_start(&s, 9_000), Some(6_000));
         assert_eq!(banner_start(&s, 3_500), Some(2_000));
         assert_eq!(banner_start(&s, 5_000), Some(6_000));
+    }
+
+    #[test]
+    fn banner_already_up_at_the_window_start_has_no_start() {
+        // A countdown that began before the window (the death was read late,
+        // seen again 21 s on): its start isn't in view, so nothing moves.
+        let s: Vec<(i64, bool)> = (0..100).map(|i| (i * 100, i >= 0)).collect();
+        assert_eq!(banner_start(&s, 5_000), None);
+        // The same banner starting a moment into the window does have one.
+        let s: Vec<(i64, bool)> = (0..100).map(|i| (i * 100, i >= 3)).collect();
+        assert_eq!(banner_start(&s, 5_000), Some(300));
     }
 }

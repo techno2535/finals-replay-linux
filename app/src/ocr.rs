@@ -1,11 +1,18 @@
 //! Windows' built-in OCR engine (Windows.Media.Ocr): no bundled models, fast on
 //! small crops. Includes crop/upscale preprocessing for small HUD text.
 
-use anyhow::{Context, Result, anyhow};
+#[cfg(windows)]
+use anyhow::{Context, anyhow};
+use anyhow::Result;
+#[cfg(windows)]
 use windows::Globalization::Language;
+#[cfg(windows)]
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+#[cfg(windows)]
 use windows::Media::Ocr::OcrEngine;
+#[cfg(windows)]
 use windows::Security::Cryptography::CryptographicBuffer;
+#[cfg(windows)]
 use windows::core::HSTRING;
 
 use crate::types::{OcrLine, OcrWord};
@@ -73,7 +80,58 @@ pub fn hud_anchor(region: &str) -> Option<[f32; 2]> {
         "top" => Some([0.5, 0.0]),
         "center" => Some([0.5, 0.5]),
         "chat" => Some([0.0, 1.0]),
+        // The death screen's killer card hugs the right screen edge and its
+        // bar ("RESPAWN AVAILABLE IN") the bottom one, like HUD elements,
+        // while the rest of the death screen is menu-centred.
+        "card" => Some([1.0, 0.5]),
+        "bar" => Some([0.5, 1.0]),
         _ => None,
+    }
+}
+
+/// Whether the layout puts a region of this anchor somewhere else than the
+/// menu mapping does (the "full" read already covers it when it doesn't).
+fn hud_moves(img: &Image, rect: [f32; 4], anchor: Option<[f32; 2]>) -> bool {
+    RAW.with(|r| match r.borrow().as_ref() {
+        Some((_, g, ptr)) if img.bgra.as_ptr() as usize == *ptr => {
+            let (a, b) = (g.rect(rect, None), g.rect(rect, anchor));
+            !g.hud_matches_ui() && a.iter().zip(b).any(|(x, y)| (x - y).abs() > 2e-3)
+        }
+        _ => false,
+    })
+}
+
+/// How long the death-screen text seen in the "center" or "full" read keeps
+/// the death card and bar reads going (the card stays up until you respawn,
+/// and those reads refresh it every second).
+const DEATH_GATE_MS: i64 = 5_000;
+
+/// Decides when the death card and bar are worth an OCR pass: only right after
+/// the ordinary reads saw death-screen text. Outside a death they'd cost two
+/// reads a second for nothing.
+pub struct DeathGate(i64);
+
+impl DeathGate {
+    pub fn new() -> Self {
+        Self(i64::MIN / 2)
+    }
+
+    /// Whether this region should be read at `t`.
+    pub fn allows(&self, name: &str, t: i64) -> bool {
+        !matches!(name, "card" | "bar") || t < self.0
+    }
+
+    /// Note what a read of `name` found.
+    pub fn note(&mut self, prof: &crate::hud::HudProfile, name: &str, t: i64, lines: &[OcrLine]) {
+        if matches!(name, "center" | "full") && lines.iter().any(|l| crate::hud::any_match(&prof.death_screen, &l.text)) {
+            self.0 = t + DEATH_GATE_MS;
+        }
+    }
+}
+
+impl Default for DeathGate {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -150,45 +208,80 @@ impl Image {
         let stride = self.width as usize * 4;
         let src = &self.bgra;
         let (wm, hm) = (self.width as i64 - 1, self.height as i64 - 1);
-        let at = |x: i64, y: i64, c: usize| src[y.clamp(0, hm) as usize * stride + x.clamp(0, wm) as usize * 4 + c] as f32;
+        // Byte offsets of a source column / row, edges repeating.
+        let col = |x: i64| x.clamp(0, wm) as usize * 4;
+        let row = |y: i64| y.clamp(0, hm) as usize * stride;
         let mut out = vec![0u8; (ow * oh * 4) as usize];
         // Source pixels per output pixel, for averaging.
         let (nx, ny) = (sx.floor().max(1.0) as i64, sy.floor().max(1.0) as i64);
         let shrink = sx > 1.5 || sy > 1.5;
-        for oy in 0..oh {
-            let cy = y0 + (oy as f32 + 0.5) * sy;
-            for ox in 0..ow {
-                let cx = x0 + (ox as f32 + 0.5) * sx;
-                let o = ((oy * ow + ox) * 4) as usize;
-                for c in 0..3 {
-                    let v = if shrink {
-                        let (xa, ya) = ((cx - nx as f32 / 2.0).round() as i64, (cy - ny as f32 / 2.0).round() as i64);
+        // Every source position depends on the output column or row alone:
+        // work them out once, not per pixel.
+        let stretch = |v: f32| if contrast { (v - 128.0) * 1.15 + 128.0 } else { v };
+        if shrink {
+            let xs: Vec<usize> = (0..ow)
+                .flat_map(|ox| {
+                    let xa = (x0 + (ox as f32 + 0.5) * sx - nx as f32 / 2.0).round() as i64;
+                    (xa..xa + nx).map(col).collect::<Vec<_>>()
+                })
+                .collect();
+            let n = (nx * ny) as f32;
+            for oy in 0..oh as usize {
+                let ya = (y0 + (oy as f32 + 0.5) * sy - ny as f32 / 2.0).round() as i64;
+                let rows: Vec<usize> = (ya..ya + ny).map(row).collect();
+                let line = &mut out[oy * ow as usize * 4..(oy + 1) * ow as usize * 4];
+                if n == 1.0 && !contrast {
+                    // One source pixel per output pixel: a copy.
+                    for (px, &x) in line.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
+                        px[..3].copy_from_slice(&src[rows[0] + x..rows[0] + x + 3]);
+                        px[3] = 255;
+                    }
+                    continue;
+                }
+                for (px, xs) in line.as_chunks_mut::<4>().0.iter_mut().zip(xs.chunks_exact(nx as usize)) {
+                    for c in 0..3 {
                         let mut sum = 0.0;
-                        for y in ya..ya + ny {
-                            for x in xa..xa + nx {
-                                sum += at(x, y, c);
+                        for &r in &rows {
+                            for &x in xs {
+                                sum += src[r + x + c] as f32;
                             }
                         }
-                        sum / (nx * ny) as f32
-                    } else {
-                        let (px, py) = (cx - 0.5, cy - 0.5);
-                        let (xa, ya) = (px.floor(), py.floor());
-                        let (fx, fy) = (px - xa, py - ya);
-                        let (xa, ya) = (xa as i64, ya as i64);
-                        let top = at(xa, ya, c) * (1.0 - fx) + at(xa + 1, ya, c) * fx;
-                        let bot = at(xa, ya + 1, c) * (1.0 - fx) + at(xa + 1, ya + 1, c) * fx;
-                        top * (1.0 - fy) + bot * fy
-                    };
-                    let v = if contrast { (v - 128.0) * 1.15 + 128.0 } else { v };
-                    out[o + c] = v.clamp(0.0, 255.0) as u8;
+                        px[c] = stretch(sum / n).clamp(0.0, 255.0) as u8;
+                    }
+                    px[3] = 255;
                 }
-                out[o + 3] = 255;
+            }
+        } else {
+            // (left, right, weight of the right one)
+            let xs: Vec<(usize, usize, f32)> = (0..ow)
+                .map(|ox| {
+                    let px = x0 + (ox as f32 + 0.5) * sx - 0.5;
+                    let xa = px.floor();
+                    (col(xa as i64), col(xa as i64 + 1), px - xa)
+                })
+                .collect();
+            for oy in 0..oh as usize {
+                let py = y0 + (oy as f32 + 0.5) * sy - 0.5;
+                let ya = py.floor();
+                let fy = py - ya;
+                let (ra, rb) = (row(ya as i64), row(ya as i64 + 1));
+                let line = &mut out[oy * ow as usize * 4..(oy + 1) * ow as usize * 4];
+                for (px, &(xa, xb, fx)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
+                    for c in 0..3 {
+                        let at = |r: usize, x: usize| src[r + x + c] as f32;
+                        let top = at(ra, xa) * (1.0 - fx) + at(ra, xb) * fx;
+                        let bot = at(rb, xa) * (1.0 - fx) + at(rb, xb) * fx;
+                        px[c] = stretch(top * (1.0 - fy) + bot * fy).clamp(0.0, 255.0) as u8;
+                    }
+                    px[3] = 255;
+                }
             }
         }
         Image { width: ow, height: oh, bgra: out }
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 /// Average colour of the most saturated bright pixels in a word box: the text
 /// colour for coloured HUD text (team colours in the killfeed), else None.
 fn word_colour(img: &Image, x: f32, y: f32, w: f32, h: f32) -> Option<[u8; 3]> {
@@ -317,6 +410,9 @@ thread_local! {
     /// (OCR) thread. The full read comes first in a frame (`region_order`),
     /// so the scoreboard crops after it follow where the board really is.
     static BOARD: std::cell::Cell<crate::detector::BoardLayout> = const { std::cell::Cell::new(crate::detector::BoardLayout::REFERENCE) };
+    /// How far each team block's rows sit below where `SB_ROW_YS` puts them
+    /// (the first block's own offset taken out), from the last full read.
+    static BLOCK_DY: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
     /// The last full-screen read on this thread showed the scoreboard.
     static BOARD_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The row-by-row read found your row on the last board: the full read
@@ -393,7 +489,7 @@ pub fn recognize_region(ocr: &Ocr, prof: &crate::hud::HudProfile, name: &str, r:
     // The killfeed is read two ways in turn: as it is, and from its team
     // colours. Each catches rows the other misses (busy backgrounds hide
     // names from the first), and a row stays up for many reads.
-    if name == "killfeed" && KILLFEED_TURN.with(|k| {
+    if Ocr::WANTS_INK_PASS && name == "killfeed" && KILLFEED_TURN.with(|k| {
         let v = k.get();
         k.set(!v);
         v
@@ -402,6 +498,11 @@ pub fn recognize_region(ocr: &Ocr, prof: &crate::hud::HudProfile, name: &str, r:
     }
     // Other scoreboard crops sit in its left part (the RS column).
     let rect = if name.starts_with("sb_") { [board.left(r.rect[0]).max(0.0), r.rect[1], r.rect[2], r.rect[3]] } else { r.rect };
+    // The death screen's pinned parts are read on their own only where they
+    // lie outside the menu box's mapping (non-16:9 frames).
+    if matches!(name, "card" | "bar") && !hud_moves(img, rect, hud_anchor(name)) {
+        return Ok(Vec::new());
+    }
     let crop = hud_crop(img, rect, r.scale, hud_anchor(name));
     ocr.recognize(&crop, rect, r.scale, img.width, img.height)
 }
@@ -427,11 +528,13 @@ pub fn recognize_full(ocr: &Ocr, prof: &crate::hud::HudProfile, img: &Image, anc
     if hits >= 2 && ROWS_OK.with(|r| r.get()) {
         let board = crate::detector::BoardLayout::measure(&prof.def.rules, &lines).unwrap_or(crate::detector::BoardLayout::REFERENCE);
         BOARD.with(|b| b.set(board));
+        BLOCK_DY.with(|b| b.set(measure_block_dy(&prof.def.rules, &lines, board)));
         return Ok(lines);
     }
     if hits >= 2 {
         let board = crate::detector::BoardLayout::measure(&prof.def.rules, &lines).unwrap_or(crate::detector::BoardLayout::REFERENCE);
         BOARD.with(|b| b.set(board));
+        BLOCK_DY.with(|b| b.set(measure_block_dy(&prof.def.rules, &lines, board)));
         let mut fixed = img.clone();
         // Your own row is drawn white: invert it so its dark text reads.
         if fixed.invert_bright_rows(board.left(0.17), board.stat(0.94).min(1.0)) > 0 {
@@ -472,14 +575,29 @@ pub fn recognize_full(ocr: &Ocr, prof: &crate::hud::HudProfile, img: &Image, anc
         out.append(&mut extra2);
         return Ok(out);
     }
+    // The TEAM PERFORMANCE tab: lone digits (a stat of 1 or 5) are often
+    // dropped at full size; read the stat rows again enlarged for them.
+    if crate::team::tab_shown(&lines) {
+        let rect = crate::team::STATS_RECT;
+        let extra = ocr.recognize(&img.crop_scaled(rect, 2.0), rect, 2.0, img.width, img.height)?;
+        let mut lines = lines;
+        crate::team::add_missing(&mut lines, extra);
+        return Ok(lines);
+    }
     Ok(lines)
 }
 
+#[cfg(windows)]
 pub struct Ocr {
     engine: OcrEngine,
 }
 
+#[cfg(windows)]
 impl Ocr {
+    /// Whether the killfeed is also read from its team-coloured ink on
+    /// alternate reads (see `recognize_region`).
+    pub const WANTS_INK_PASS: bool = true;
+
     pub fn new() -> Result<Self> {
         let engine = OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from("en-US"))?)
             .or_else(|_| OcrEngine::TryCreateFromUserProfileLanguages())
@@ -518,6 +636,14 @@ impl Ocr {
         Ok(out)
     }
 }
+
+/// The platform's text recognition: `Ocr::new()` and `Ocr::recognize` (see
+/// above; the Windows one is Windows.Media.Ocr).
+#[cfg(target_os = "linux")]
+#[path = "linux/ocr.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+pub use platform::Ocr;
 
 // ------------------------------------------------------------ scoreboard rows
 
@@ -571,6 +697,62 @@ const SB_ROW_HALF_H: f32 = 0.0165;
 pub const SB_IDENT: (f32, f32) = (0.2, 0.43);
 /// Stats a row is read for, in order.
 pub const SB_STATS: [&str; 7] = ["elims", "assists", "deaths", "revives", "combat", "support", "objective"];
+
+/// Where the team blocks really sit, from the names of a full read. The row
+/// positions are measured on boards with three players a team and no divider
+/// between teams; a tournament board puts "VS" between two teams, so the
+/// second block sits lower, and its crops straddle two rows. Each block after
+/// the first is moved by how much further down than the first block's own
+/// offset its rows are (names read on the same board sit on the same
+/// baseline, so the first block's offset cancels out); a shift under a few
+/// pixels is left as the tuned position.
+fn measure_block_dy(rules: &crate::hud::RulesDef, lines: &[OcrLine], board: crate::detector::BoardLayout) -> [f32; 4] {
+    let mut dy = [0.0f32; 4];
+    let ys = if board.post { SB_POST_ROW_YS } else { SB_ROW_YS };
+    let words: Vec<&OcrWord> = lines.iter().flat_map(|l| l.words.iter()).collect();
+    let norm = |w: &OcrWord| crate::text::norm_alnum(&w.text);
+    let heads: Vec<f32> = words.iter().filter(|w| rules.scoreboard_anchors.iter().any(|a| a.eq_ignore_ascii_case(&norm(w)))).map(|w| w.cy()).collect();
+    if heads.len() < 2 {
+        return dy;
+    }
+    let header_y = heads.iter().sum::<f32>() / heads.len() as f32;
+    let first_col = rules.scoreboard_columns.values().map(|x| board.stat(*x)).fold(f32::MAX, f32::min);
+    let (x0, x1) = (board.left(0.17), first_col - 0.05);
+    // One name per row: letters, left of the stats, of a row's height (the
+    // big end-of-match banner is not a row).
+    let mut names: Vec<(f32, f32)> = words
+        .iter()
+        .filter(|w| w.cy() > header_y + 0.015 && w.x > x0 && w.x < x1 && w.h < 0.03)
+        .filter(|w| w.text.chars().filter(|c| c.is_alphabetic()).count() >= 3)
+        .map(|w| (w.cy(), w.h))
+        .collect();
+    names.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut rows: Vec<f32> = Vec::new();
+    for (y, _) in names {
+        if rows.last().is_none_or(|l| y - l >= 0.012) {
+            rows.push(y);
+        }
+    }
+    // Your row is the first; where it sits from its slot is the rows' own
+    // offset (the name's middle is not the row's). Every other row is
+    // matched to the slot nearest to it with that offset.
+    let Some(&first) = rows.first() else { return dy };
+    let base = first - ys[0];
+    let mut per_block: [Vec<f32>; 4] = Default::default();
+    for y in rows {
+        let Some((j, d)) = ys.iter().enumerate().map(|(j, r)| (j, y - r - base)).min_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap_or(std::cmp::Ordering::Equal)) else { continue };
+        if d.abs() < 0.015 {
+            per_block[j / 3].push(d);
+        }
+    }
+    for (b, mut ds) in per_block.into_iter().enumerate().skip(1) {
+        ds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some(&d) = ds.get(ds.len() / 2).filter(|d| d.abs() >= 0.006) {
+            dy[b] = d;
+        }
+    }
+    dy
+}
 
 /// One cell of a row: where it is on the frame and where its words go.
 #[derive(Clone, Copy)]
@@ -635,7 +817,11 @@ pub fn recognize_rows(ocr: &Ocr, prof: &crate::hud::HudProfile, img: &Image, boa
     // Crops per row and cell.
     let mut rows: Vec<Vec<Image>> = Vec::new();
     let mut bgs: Vec<Option<[u8; 3]>> = Vec::new();
-    let ys = if board.post { SB_POST_ROW_YS } else { SB_ROW_YS };
+    let mut ys = if board.post { SB_POST_ROW_YS } else { SB_ROW_YS };
+    let dy = BLOCK_DY.with(|b| b.get());
+    for (i, y) in ys.iter_mut().enumerate() {
+        *y += dy[i / 3];
+    }
     for &y in &ys {
         let id = cells[0];
         let raw: Vec<Image> = cells.iter().map(|c| img.crop_scaled([c.x0, y - SB_ROW_HALF_H, c.x1 - c.x0, 2.0 * SB_ROW_HALF_H], SCALE)).collect();
@@ -1093,6 +1279,61 @@ mod layout_tests {
         clear_prepared();
     }
 
+    /// The death card is pinned to the screen's right edge: on 21:9 and 32:9
+    /// frames (where it lies mostly or wholly outside the menu box) its crop
+    /// is cut from there and is the size a 1080p frame's is; at 16:9 the
+    /// region isn't read separately at all. Measured card (21:9 footage,
+    /// 2580x1080): header bar at x 0.8411..0.9841 of the frame.
+    #[test]
+    fn the_death_card_is_read_from_the_screen_edge() {
+        let card = [0.68, 0.2, 0.32, 0.26];
+        let anchor = hud_anchor("card");
+        for (w, h) in [(2580u32, 1080u32), (3440, 1440), (3840, 1080)] {
+            let l = HudLayout::default();
+            let g = crate::layout::Geometry::new(&l, w, h);
+            // The card's header bar in reference coordinates (measured).
+            let bar = [0.786, 0.2519, 0.1926, 0.03];
+            let canon = prepare(&Arc::new(frame(w, h, g.rect(bar, anchor))), &l);
+            assert!(hud_moves(&canon, card, anchor), "{w}x{h}");
+            let k = hud_crop(&canon, card, 1.5, anchor);
+            assert!(mean(&k.crop_scaled([0.0, 0.0, 1.0, 1.0], 1.0)) > 5.0, "{w}x{h}: the card is in its crop");
+            // Through the menu mapping it's cut off or missing.
+            assert!(mean(&canon.crop_scaled(card, 1.0)) < mean(&k.crop_scaled([0.0, 0.0, 1.0, 1.0], 1.0)), "{w}x{h}");
+            clear_prepared();
+        }
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440)] {
+            let l = HudLayout::default();
+            let canon = prepare(&Arc::new(frame(w, h, [0.79, 0.25, 0.19, 0.03])), &l);
+            assert!(!hud_moves(&canon, card, anchor), "{w}x{h}");
+            clear_prepared();
+        }
+        // The bottom bar: only where the menu box is letterboxed vertically.
+        let bar = [0.2, 0.9, 0.6, 0.1];
+        for (w, h, moves) in [(3440u32, 1440u32, false), (1920, 1200, true), (1440, 1080, true)] {
+            let l = HudLayout::default();
+            let canon = prepare(&Arc::new(frame(w, h, [0.0, 0.0, 0.1, 0.1])), &l);
+            assert_eq!(hud_moves(&canon, bar, hud_anchor("bar")), moves, "{w}x{h}");
+            clear_prepared();
+        }
+    }
+
+    /// The pinned death card and bar are only read for a few seconds after an
+    /// ordinary read saw death-screen text.
+    #[test]
+    fn the_card_and_bar_wait_for_death_screen_text() {
+        let prof = crate::hud::HudProfile::default_profile();
+        let line = |t: &str| OcrLine::from_words(vec![OcrWord { text: t.into(), x: 0.0, y: 0.0, w: 0.1, h: 0.02, rgb: None }]);
+        let mut g = DeathGate::new();
+        assert!(g.allows("full", 1_000) && !g.allows("card", 1_000) && !g.allows("bar", 1_000));
+        // Other text, or the card's own read, doesn't open it.
+        g.note(&prof, "full", 1_000, &[line("ROUND 1")]);
+        g.note(&prof, "card", 1_000, &[line("ELIMINATED BY")]);
+        assert!(!g.allows("card", 1_500));
+        g.note(&prof, "center", 2_000, &[line("RESPAWN AVAILABLE IN 12")]);
+        assert!(g.allows("card", 2_000) && g.allows("bar", 6_000));
+        assert!(!g.allows("card", 7_100));
+    }
+
     /// A 1440p 16:9 frame is the reference, shrunk.
     #[test]
     fn a_1440p_frame_shrinks_to_the_reference() {
@@ -1117,5 +1358,135 @@ mod layout_tests {
         // Read straight from the frame, the old rect is mostly empty.
         assert!(mean(&canon.crop_scaled(kf, 1.0)) < 200.0);
         clear_prepared();
+    }
+}
+
+#[cfg(test)]
+mod resample_tests {
+    use super::Image;
+
+    /// `resample` as it was before its source positions were worked out per
+    /// column and row: the result must not change.
+    fn reference(img: &Image, rect: [f32; 4], ow: u32, oh: u32, contrast: bool) -> Image {
+        let (fw, fh) = (img.width as f32, img.height as f32);
+        let (ow, oh) = (ow.max(1), oh.max(1));
+        let sx = rect[2] * fw / ow as f32;
+        let sy = rect[3] * fh / oh as f32;
+        let (x0, y0) = (rect[0] * fw, rect[1] * fh);
+        let stride = img.width as usize * 4;
+        let (wm, hm) = (img.width as i64 - 1, img.height as i64 - 1);
+        let at = |x: i64, y: i64, c: usize| img.bgra[y.clamp(0, hm) as usize * stride + x.clamp(0, wm) as usize * 4 + c] as f32;
+        let mut out = vec![0u8; (ow * oh * 4) as usize];
+        let (nx, ny) = (sx.floor().max(1.0) as i64, sy.floor().max(1.0) as i64);
+        let shrink = sx > 1.5 || sy > 1.5;
+        for oy in 0..oh {
+            let cy = y0 + (oy as f32 + 0.5) * sy;
+            for ox in 0..ow {
+                let cx = x0 + (ox as f32 + 0.5) * sx;
+                let o = ((oy * ow + ox) * 4) as usize;
+                for c in 0..3 {
+                    let v = if shrink {
+                        let (xa, ya) = ((cx - nx as f32 / 2.0).round() as i64, (cy - ny as f32 / 2.0).round() as i64);
+                        let mut sum = 0.0;
+                        for y in ya..ya + ny {
+                            for x in xa..xa + nx {
+                                sum += at(x, y, c);
+                            }
+                        }
+                        sum / (nx * ny) as f32
+                    } else {
+                        let (px, py) = (cx - 0.5, cy - 0.5);
+                        let (xa, ya) = (px.floor(), py.floor());
+                        let (fx, fy) = (px - xa, py - ya);
+                        let (xa, ya) = (xa as i64, ya as i64);
+                        let top = at(xa, ya, c) * (1.0 - fx) + at(xa + 1, ya, c) * fx;
+                        let bot = at(xa, ya + 1, c) * (1.0 - fx) + at(xa + 1, ya + 1, c) * fx;
+                        top * (1.0 - fy) + bot * fy
+                    };
+                    let v = if contrast { (v - 128.0) * 1.15 + 128.0 } else { v };
+                    out[o + c] = v.clamp(0.0, 255.0) as u8;
+                }
+                out[o + 3] = 255;
+            }
+        }
+        Image { width: ow, height: oh, bgra: out }
+    }
+
+    #[test]
+    fn resample_is_bit_identical_to_the_per_pixel_version() {
+        let (w, h) = (413u32, 251u32);
+        let mut seed = 12345u32;
+        let bgra: Vec<u8> = (0..w * h * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let img = Image { width: w, height: h, bgra };
+        // Shrinks (1x1 and averaged boxes), enlargements, rects reaching past the frame.
+        let cases: [([f32; 4], u32, u32); 6] = [
+            ([0.0, 0.0, 1.0, 1.0], 231, 137),
+            ([0.0, 0.0, 1.0, 1.0], 100, 60),
+            ([0.1, 0.2, 0.5, 0.4], 330, 170),
+            ([0.62, 0.014, 0.38, 0.156], 157, 79),
+            ([-0.1, -0.05, 1.3, 1.2], 300, 300),
+            ([0.5, 0.5, 0.7, 0.7], 80, 80),
+        ];
+        for (rect, ow, oh) in cases {
+            for contrast in [false, true] {
+                let a = img.resample(rect, ow, oh, contrast);
+                let b = reference(&img, rect, ow, oh, contrast);
+                assert!(a.width == b.width && a.height == b.height && a.bgra == b.bgra, "{rect:?} {ow}x{oh} contrast={contrast}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod board_block_tests {
+    use super::*;
+
+    type Row = &'static [(&'static str, f32, f32, f32, f32)];
+
+    /// Where the measured team labels put that board's left part.
+    const BOARD: crate::detector::BoardLayout = crate::detector::BoardLayout { scale: 1.0, offset: 0.0, shift: -0.042, post: false };
+
+    /// A tournament board's full read (real, 32:9 video): the second team's
+    /// block, below the "VS", sits lower than the reference rows put it.
+    const TOURNAMENT_NAMES: &[Row] = &[
+        &[("COMBAT", 0.520, 0.159, 0.031, 0.014)],
+        &[("SUPPORT", 0.577, 0.159, 0.034, 0.014)],
+        &[("OBJECTIVE", 0.635, 0.159, 0.035, 0.014)],
+        &[("PLAYER_ALPHA#0001", 0.161, 0.208, 0.104, 0.014)],
+        &[("PLAYER_BRAVO#0002", 0.160, 0.249, 0.092, 0.014)],
+        &[("PLAYER_CHARLIE#0003", 0.162, 0.412, 0.084, 0.014)],
+        &[("PLAYER_DELTA#0004", 0.160, 0.453, 0.101, 0.014)],
+        &[("330H", 0.161, 0.492, 0.020, 0.014), ("PLAYER_ECHO", 0.185, 0.492, 0.067, 0.014)],
+        &[("TEJETSETTERS", 0.333, 0.817, 0.371, 0.107)],
+    ];
+
+    fn read(rows: &[Row]) -> Vec<OcrLine> {
+        rows.iter().map(|r| OcrLine::from_words(r.iter().map(|&(t, x, y, w, h)| OcrWord { text: t.into(), x, y, w, h, rgb: None }).collect())).collect()
+    }
+
+    #[test]
+    fn second_block_is_found_below_the_vs() {
+        let prof = crate::hud::HudProfile::default_profile();
+        let dy = measure_block_dy(&prof.def.rules, &read(TOURNAMENT_NAMES), BOARD);
+        assert_eq!(dy[0], 0.0);
+        assert!((dy[1] - 0.0085).abs() < 0.002, "{dy:?}");
+        assert_eq!(dy[2], 0.0);
+    }
+
+    #[test]
+    fn evenly_spaced_blocks_are_left_alone() {
+        let prof = crate::hud::HudProfile::default_profile();
+        let rows: Vec<Row> = [0.2145f32, 0.2552, 0.2959, 0.4097, 0.4504, 0.4911]
+            .iter()
+            .map(|&y| -> Row { Box::leak(Box::new([("PLAYERNAME#1234", 0.16, y - 0.007, 0.1, 0.014)])) })
+            .collect();
+        let mut all = TOURNAMENT_NAMES[..3].to_vec();
+        all.extend(rows);
+        assert_eq!(measure_block_dy(&prof.def.rules, &read(&all), BOARD), [0.0; 4]);
     }
 }

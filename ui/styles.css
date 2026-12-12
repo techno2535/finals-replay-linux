@@ -293,6 +293,9 @@ table.stats th, table.stats td { padding: 9px 10px; border-bottom: 1px solid var
 table.stats th { color: var(--faint); font-weight: 500; font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; }
 table.stats th:first-child, table.stats td:first-child { text-align: left; }
 table.stats tr.total td { font-weight: 650; border-top: 1px solid var(--line-2); }
+table.stats.team tr.own td { font-weight: 700; }
+table.stats.team td.best { color: var(--bookmark); }
+table.stats.team td small { display: block; color: var(--faint); font-weight: 400; font-size: 11px; }
 table.stats td.e { color: var(--elim); } table.stats td.d { color: var(--death); }
 .mini { width: 100%; height: 34px; display: block; }
 .note { color: var(--muted); font-size: 12.5px; }
@@ -319,7 +322,6 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid rgba(240,68
 .sc { max-width: 800px; padding-bottom: 120px; }
 .sc-head { display: flex; align-items: center; gap: 14px; margin-bottom: 6px; }
 .sc-head h1 { margin: 0; }
-.sc-head .kofi { margin-left: auto; }
 .sidx { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; margin: 0 -24px; padding: 10px 24px 0; background: linear-gradient(var(--bg) 82%, rgba(29,26,32,0)); }
 .sidx-in { display: flex; gap: 2px; position: relative; border-bottom: 1px solid var(--line); flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .sidx a { padding: 7px 11px 9px; color: var(--muted); font-family: var(--font-display); font-style: italic; font-size: 16px; letter-spacing: .5px; text-transform: uppercase; white-space: nowrap; text-decoration: none; }
@@ -339,6 +341,9 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid rgba(240,68
 .srow + .srow, .srow + .kids, .kids + .srow, .kids + .mon { border-top: 1px solid var(--line); }
 .srow > .k { flex: 1; min-width: 0; font-weight: 700; }
 .srow > .k small { display: block; font-weight: 500; color: var(--muted); font-size: 13px; }
+.bind-line { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); user-select: all; }
+.hk { display: flex; align-items: center; gap: 10px; }
+.hk-note { font-size: 13px; color: var(--muted); max-width: 340px; text-align: right; }
 .srow > .c { display: flex; align-items: center; gap: 10px; }
 .srow.stack { flex-direction: column; align-items: stretch; gap: 10px; }
 .srow.stack > .k { flex: none; }
@@ -785,6 +790,7 @@ table.sb .rel { line-height: 1; }
 .rs-pop label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
 .rs-pop input { width: 96px; padding: 5px 8px; background: var(--panel-2); color: var(--text, #fff); border: 1px solid var(--line); border-radius: 6px; font: inherit; font-size: 14px; text-transform: none; letter-spacing: 0; font-variant-numeric: tabular-nums; }
 .rs-pop input::placeholder { color: var(--muted); }
+.rs-pop input.invalid { border-color: #ff5a5a; box-shadow: 0 0 0 2px rgba(255, 90, 90, .35); }
 
 /* ================= Player controls =================
    Flush with the stage: no container of their own, just a row under the
@@ -954,16 +960,8 @@ h2 { font-size: 17px; letter-spacing: .6px; }
 ::-webkit-scrollbar-corner { background: transparent; }
 ::-webkit-scrollbar-button { display: none; }
 
-/* Ko-fi badge, ahead of the nav links. */
+/* Nav links line up with the other top-bar items. */
 .nav { align-items: center; }
-.kofi { --kofi-heart: #ff5e5b; display: inline-flex; align-items: center; gap: 5px; margin-right: 8px; padding: 3px 10px 3px 7px; height: 26px; border-radius: 13px; border: 1px solid var(--line-2); background: var(--panel-2); color: #fff; font-family: var(--font-display); font-style: italic; font-weight: 800; font-size: 14px; letter-spacing: .4px; cursor: pointer; transition: background .12s, border-color .12s; }
-.kofi svg { width: 17px; height: 17px; }
-.kofi:hover { background: var(--fin); border-color: var(--fin); }
-.kofi:hover svg { --kofi-heart: var(--fin); }
-.kofi.icon { width: 30px; height: 30px; padding: 0; justify-content: center; border-radius: 50%; }
-.kofi.icon svg { width: 18px; height: 18px; }
-.page .kofi { height: 32px; padding: 4px 14px 4px 10px; border-radius: 16px; font-size: 15px; }
-.page .kofi svg { width: 19px; height: 19px; }
 
 /* First-run setup. */
 .update-btn { display: inline-flex; align-items: center; gap: 5px; margin-right: 8px; height: 26px; padding: 3px 11px 3px 8px; border-radius: 13px; border: 1px solid var(--fin); background: transparent; color: #fff; font-family: var(--font-display); font-style: italic; font-weight: 800; font-size: 14px; letter-spacing: .4px; cursor: pointer; transition: background .12s; }
@@ -988,5 +986,36 @@ h2 { font-size: 17px; letter-spacing: .6px; }
 .q-warn::before { content: "⚠ "; }
 
 /* Export video, at the end of the game page's tab row. */
-.tabs .export-btn { margin-left: auto; align-self: center; margin-bottom: 6px; }
+.tabs .export-grp { margin-left: auto; align-self: center; margin-bottom: 6px; display: inline-flex; gap: 8px; }
 .tabs .export-btn:disabled { opacity: .75; cursor: default; }
+
+/* ---- Clips: a marker on the match timeline, and the Clips page ---- */
+:root { --clip: #5cc8ff; }
+.timeline .clipband { position: absolute; top: 49px; height: 3px; border-radius: 2px; background: var(--clip); opacity: .55; pointer-events: none; }
+.timeline .mk.clip { top: 52px; width: 14px; height: 14px; transform: translate(-7px, 0); border-radius: 3px; color: var(--clip); z-index: 1; }
+.timeline .mk.clip svg { width: 14px; height: 14px; display: block; }
+.ev .ico.clip { background: var(--clip); border-radius: 3px; }
+.clips { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+.clip { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column; }
+.clip.flash-in { border-color: var(--clip); box-shadow: 0 0 0 1px var(--clip); }
+.clip-pic { position: relative; aspect-ratio: 16 / 9; background: #111; cursor: pointer; display: grid; place-items: center; }
+.clip-pic.playing { cursor: default; }
+.clip-pic img, .clip-pic video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.clip-none { position: absolute; inset: 0; background: linear-gradient(135deg, #2c2832, #1a171d); }
+.clip-len { position: absolute; right: 8px; bottom: 8px; padding: 1px 6px; border-radius: 4px; background: rgba(0,0,0,.72); font-size: 12px; font-variant-numeric: tabular-nums; }
+.clip-go { position: absolute; inset: 0; display: grid; place-items: center; opacity: 0; transition: opacity .15s; background: rgba(0,0,0,.25); }
+.clip-go svg { width: 44px; height: 44px; color: #fff; }
+.clip-pic:hover .clip-go { opacity: 1; }
+.clip-pic.playing .clip-go, .clip-pic.playing .clip-len { display: none; }
+.clip-body { padding: 10px 12px 12px; }
+.clip-name { font-weight: 650; cursor: text; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clip-edit { width: 100%; font: inherit; }
+.clip-meta { color: var(--muted); font-size: 12px; margin: 3px 0 9px; }
+.clip-acts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.btn.danger:hover { border-color: var(--death); color: var(--death); }
+.ev:has([data-clip]) .acts { opacity: 1; }
+
+/* Tournament seed: a chip beside the result, and the seeding table. */
+.badge.seed { color: var(--rs-gain); border-color: var(--line-2); font-variant-numeric: tabular-nums; }
+.seeds .seed-n { width: 56px; font-variant-numeric: tabular-nums; }
+.seeds tr.you td { color: var(--text); font-weight: 700; }

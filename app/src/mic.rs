@@ -7,27 +7,42 @@
 //! to the default device while the chosen one is missing and back once it
 //! returns, and follows the default device when it changes.
 
+#[cfg(windows)]
 use std::sync::Arc;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use anyhow::{Context, Result, anyhow};
+#[cfg(windows)]
 use parking_lot::Mutex;
 use serde::Serialize;
+#[cfg(windows)]
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole,
 };
+#[cfg(windows)]
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+#[cfg(windows)]
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
+#[cfg(windows)]
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToBSTR};
+#[cfg(windows)]
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
+#[cfg(windows)]
 use windows::core::HSTRING;
 
+#[cfg(windows)]
 use crate::audio_mix::{MicConverter, MicTimeline, SampleFormat};
+#[cfg(windows)]
 use crate::clock;
+#[cfg(windows)]
 use crate::encoder::{AUDIO_BLOCK, AUDIO_CHANNELS, AUDIO_RATE};
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,6 +51,7 @@ pub struct MicDevice {
     pub name: String,
 }
 
+#[cfg(windows)]
 /// Active capture devices, the default first.
 pub fn list() -> Vec<MicDevice> {
     // On its own thread: the caller's COM apartment is unknown.
@@ -50,6 +66,7 @@ pub fn list() -> Vec<MicDevice> {
     .unwrap_or_default()
 }
 
+#[cfg(windows)]
 unsafe fn list_inner() -> Result<Vec<MicDevice>> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -67,6 +84,7 @@ unsafe fn list_inner() -> Result<Vec<MicDevice>> {
     }
 }
 
+#[cfg(windows)]
 unsafe fn device_id(d: &IMMDevice) -> Result<String> {
     unsafe {
         let p = d.GetId()?;
@@ -76,6 +94,7 @@ unsafe fn device_id(d: &IMMDevice) -> Result<String> {
     }
 }
 
+#[cfg(windows)]
 unsafe fn friendly_name(d: &IMMDevice) -> Result<String> {
     unsafe {
         let store = d.OpenPropertyStore(STGM_READ)?;
@@ -86,6 +105,7 @@ unsafe fn friendly_name(d: &IMMDevice) -> Result<String> {
     }
 }
 
+#[cfg(windows)]
 /// Captures until `stop`, keeping `live` set while samples are flowing.
 /// `device` is a device id, or empty for the default device.
 pub fn spawn(device: String, timeline: Arc<Mutex<MicTimeline>>, live: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
@@ -117,6 +137,7 @@ pub fn spawn(device: String, timeline: Arc<Mutex<MicTimeline>>, live: Arc<Atomic
         .expect("spawn mic thread")
 }
 
+#[cfg(windows)]
 /// The device to use for `wanted`: it if present and active, else the default.
 unsafe fn resolve(en: &IMMDeviceEnumerator, wanted: &str) -> Result<IMMDevice> {
     unsafe {
@@ -131,6 +152,7 @@ unsafe fn resolve(en: &IMMDeviceEnumerator, wanted: &str) -> Result<IMMDevice> {
     }
 }
 
+#[cfg(windows)]
 /// A mix format's sample layout, if it's one `MicConverter` reads.
 unsafe fn parse_format(f: *const WAVEFORMATEX) -> Option<(SampleFormat, usize, u32)> {
     unsafe {
@@ -152,6 +174,7 @@ unsafe fn parse_format(f: *const WAVEFORMATEX) -> Option<(SampleFormat, usize, u
     }
 }
 
+#[cfg(windows)]
 unsafe fn open(dev: &IMMDevice) -> Result<(IAudioClient, MicConverter, usize, u32)> {
     unsafe {
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
@@ -185,6 +208,7 @@ unsafe fn open(dev: &IMMDevice) -> Result<(IAudioClient, MicConverter, usize, u3
     }
 }
 
+#[cfg(windows)]
 fn run(wanted: &str, timeline: &Mutex<MicTimeline>, live: &AtomicBool, stop: &AtomicBool) -> Result<()> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -237,3 +261,11 @@ fn run(wanted: &str, timeline: &Mutex<MicTimeline>, live: &AtomicBool, stop: &At
         r
     }
 }
+
+/// The platform's microphone capture: `list` and `spawn` (the Windows one is
+/// WASAPI).
+#[cfg(target_os = "linux")]
+#[path = "linux/mic.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+pub use platform::*;

@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+#[cfg(windows)]
 use tauri_plugin_updater::UpdaterExt;
 
 struct AppState {
@@ -22,8 +23,13 @@ struct AppState {
     /// The game being exported to a single video, if any.
     exporting: Arc<Mutex<Option<String>>>,
     /// A newer release, once a check has found one.
+    #[cfg(windows)]
     update: Mutex<Option<UpdateInfo>>,
+    #[cfg(windows)]
     updating: std::sync::atomic::AtomicBool,
+    /// Where the web view loads footage from (see `linux/media_http.rs`).
+    #[cfg(target_os = "linux")]
+    media: finals_core::media_http::MediaServer,
     /// The microphone check in Settings, while it runs.
     mic_test: Mutex<Option<finals_core::mic_test::MicTest>>,
 }
@@ -41,8 +47,12 @@ impl AppState {
 // answers exactly the range asked for, and only files inside the recordings
 // folder are served.
 
+// On Linux, WebKitGTK can't play from a custom scheme: see `linux/media_http.rs`.
+
+#[cfg(windows)]
 const MEDIA_MAX_CHUNK: u64 = 2 * 1024 * 1024;
 
+#[cfg(windows)]
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -62,6 +72,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Parse "bytes=a-b" / "bytes=a-" / "bytes=-n" into an inclusive range.
+#[cfg(windows)]
 fn parse_range(h: &str, len: u64) -> Option<(u64, u64)> {
     let r = h.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
     let (a, b) = r.split_once('-')?;
@@ -76,6 +87,7 @@ fn parse_range(h: &str, len: u64) -> Option<(u64, u64)> {
     (start <= end && start < len).then_some((start, end))
 }
 
+#[cfg(windows)]
 fn media_response(root: &std::path::Path, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     use tauri::http::{Response, StatusCode, header};
@@ -278,6 +290,18 @@ fn export_game(app: AppHandle, state: State<AppState>, id: String) -> Result<(),
     Ok(())
 }
 
+/// Save the picture of a game's report (drawn by the window) next to the
+/// video exports. Only a real session's id and PNG bytes are taken; the file
+/// name is made here. Returns the path, for "Show in folder".
+#[tauri::command]
+fn save_report_png(state: State<AppState>, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let id = request.headers().get("x-session-id").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("No picture was sent.".into());
+    };
+    finals_core::export::save_report_png(&state.store()?, &id, bytes)
+}
+
 /// The game the window should open on, if it was created to show one.
 #[tauri::command]
 fn take_open_game(state: State<AppState>) -> Option<String> {
@@ -349,6 +373,17 @@ fn delete_session(state: State<AppState>, id: String) -> Result<(), String> {
         return Err("This game is still in progress.".into());
     }
     state.store()?.delete_session(&id).map_err(|e| e.to_string())
+}
+
+/// Delete a game's footage but keep its report, stats and ranked history.
+#[tauri::command]
+fn delete_footage(state: State<AppState>, id: String) -> Result<(), String> {
+    if live_id(&state).as_deref() == Some(id.as_str()) {
+        return Err("This game is still in progress.".into());
+    }
+    // The live game's chunk list can lag behind: keep what overlaps its window.
+    let protect = state.engine.status.lock().as_ref().and_then(|s| s.live.as_ref().map(|l| (l.started_ms - 30_000, i64::MAX / 2)));
+    state.store()?.delete_footage(&id, protect).map_err(|e| e.to_string())
 }
 
 /// action: "remove" | "restore" | "confirm"
@@ -474,11 +509,90 @@ fn start_overhead_test(state: State<AppState>) {
     let _ = state.engine.tx.send(Command::OverheadTest);
 }
 
+/// A clip as the Clips page shows it: its record, and where its video and
+/// thumbnail are (for the web view's local server).
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+struct ClipView {
+    #[serde(flatten)]
+    clip: finals_core::clips::Clip,
+    path: String,
+    thumb_path: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn clip_view(root: &std::path::Path, clip: finals_core::clips::Clip) -> ClipView {
+    let (video, thumb) = finals_core::clips::paths(root, &clip);
+    ClipView { clip, path: video.to_string_lossy().into_owned(), thumb_path: thumb.map(|t| t.to_string_lossy().into_owned()) }
+}
+
+/// Every clip, newest first.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+fn list_clips(state: State<AppState>) -> Result<Vec<ClipView>, String> {
+    let root = state.store()?.root;
+    Ok(finals_core::clips::list(&root).into_iter().map(|c| clip_view(&root, c)).collect())
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+fn rename_clip(state: State<AppState>, id: String, name: String) -> Result<ClipView, String> {
+    let root = state.store()?.root;
+    let c = finals_core::clips::rename(&root, &id, &name).map_err(|e| e.to_string())?;
+    Ok(clip_view(&root, c))
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+fn delete_clip(state: State<AppState>, id: String) -> Result<(), String> {
+    finals_core::clips::delete(&state.store()?.root, &id).map_err(|e| e.to_string())
+}
+
+/// Copies a clip to the exports folder; returns the copy's path.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn export_clip(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let root = state.store()?.root;
+    tauri::async_runtime::spawn_blocking(move || finals_core::clips::export(&root, &id).map(|p| p.to_string_lossy().into_owned()).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())?
+}
+
+// The clip key (Hyprland only), see `linux/hotkey.rs`.
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn hotkey_status() -> finals_core::hotkey::Status {
+    let hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty());
+    finals_core::hotkey::Hypr::real().status(hyprland)
+}
+
+/// A key press as a Hyprland key; `None` while only a modifier is held.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+fn hotkey_from_event(code: String, sup: bool, shift: bool, ctrl: bool, alt: bool) -> Result<Option<String>, String> {
+    finals_core::hotkey::key_from_event(&code, sup, shift, ctrl, alt).map_err(|e| e.to_string())
+}
+
+/// What else is bound to this key now, if anything.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn hotkey_conflict(key: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || finals_core::hotkey::Hypr::real().conflict(&key).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())?
+}
+
+/// Writes the bind file (and the loader line, when `install_loader`) and
+/// reloads Hyprland; nothing stays changed if it reports errors.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn hotkey_apply(key: String, fallback: String, install_loader: bool) -> Result<(), String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    tauri::async_runtime::spawn_blocking(move || finals_core::hotkey::Hypr::real().apply(&key, &fallback, install_loader, now).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn open_path(path: String) -> Result<(), String> {
     let p = std::path::PathBuf::from(&path);
     let _ = std::fs::create_dir_all(&p);
-    std::process::Command::new("explorer").arg(p).spawn().map_err(|e| e.to_string())?;
+    finals_core::platform::open_path(&p).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -487,23 +601,42 @@ fn open_config_dir() -> Result<(), String> {
     open_path(config_dir().to_string_lossy().to_string())
 }
 
-const SUPPORT_URL: &str = "https://ko-fi.com/quentinsoftpaw";
-
-/// Opens the fixed Ko-fi page in the default browser (no URL comes from the UI).
-#[tauri::command]
-fn open_support() -> Result<(), String> {
-    std::process::Command::new("explorer").arg(SUPPORT_URL).spawn().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 #[tauri::command]
 fn reveal_file(path: String) -> Result<(), String> {
-    std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn().map_err(|e| e.to_string())?;
+    finals_core::platform::reveal_file(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 // ---------------------------------------------------------------- updates
+// The updater is Windows-only: upstream's releases are Windows installers.
 
+#[tauri::command]
+fn app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// What the window needs to know about this platform and run: the OS, so it
+/// can drop the Windows-only parts, and where footage is served from (none on
+/// Windows, where the `media` protocol is used).
+#[derive(Serialize)]
+struct AppInfo {
+    os: &'static str,
+    media_base: Option<String>,
+}
+
+#[tauri::command]
+fn app_info(state: State<AppState>) -> AppInfo {
+    #[cfg(target_os = "linux")]
+    let media_base = Some(state.media.base_url().to_string());
+    #[cfg(not(target_os = "linux"))]
+    let media_base = {
+        let _ = &state;
+        None
+    };
+    AppInfo { os: std::env::consts::OS, media_base }
+}
+
+#[cfg(windows)]
 #[derive(Clone, Serialize)]
 struct UpdateInfo {
     version: String,
@@ -512,6 +645,7 @@ struct UpdateInfo {
 }
 
 /// Asks GitHub for the latest release; tells the window when it's newer.
+#[cfg(windows)]
 async fn find_update(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
     let found = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| format!("Couldn't check for updates: {e}"))?;
     let info = found.map(|u| UpdateInfo { version: u.version.clone(), current: u.current_version.clone(), notes: u.body.clone().unwrap_or_default() });
@@ -524,6 +658,7 @@ async fn find_update(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
 }
 
 /// Looks shortly after launch, then every few hours, while the setting is on.
+#[cfg(windows)]
 fn watch_for_updates(app: AppHandle) {
     use finals_core::updates::{CHECK_EVERY_S, FIRST_CHECK_AFTER_S};
     std::thread::spawn(move || {
@@ -538,16 +673,13 @@ fn watch_for_updates(app: AppHandle) {
     });
 }
 
-#[tauri::command]
-fn app_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
-
+#[cfg(windows)]
 #[tauri::command]
 fn get_update(state: State<AppState>) -> Option<UpdateInfo> {
     state.update.lock().clone()
 }
 
+#[cfg(windows)]
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
     find_update(&app).await
@@ -555,6 +687,7 @@ async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
 
 /// Downloads the new installer (its signature is checked), then closes the
 /// app cleanly and runs it; the new version starts when it's done.
+#[cfg(windows)]
 #[tauri::command]
 async fn install_update(app: AppHandle) -> Result<(), String> {
     use std::sync::atomic::Ordering;
@@ -603,26 +736,12 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 }
 
 /// Opens a release's page on GitHub (only ever a version from the update check).
+#[cfg(windows)]
 #[tauri::command]
 fn open_release_notes(version: String) -> Result<(), String> {
     let url = finals_core::updates::release_url(&version).ok_or("not a version")?;
-    std::process::Command::new("explorer").arg(url).spawn().map_err(|e| e.to_string())?;
+    finals_core::platform::open_url(&url).map_err(|e| e.to_string())?;
     Ok(())
-}
-
-fn single_instance() -> bool {
-    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-    use windows::Win32::System::Threading::CreateMutexW;
-    use windows::core::w;
-    unsafe {
-        let h = CreateMutexW(None, true, w!("Local\\FinalsReplaySingleInstance"));
-        if h.is_err() {
-            return true;
-        }
-        // Leak the handle: held for the life of the process.
-        std::mem::forget(h);
-        GetLastError() != ERROR_ALREADY_EXISTS
-    }
 }
 
 /// Shows the main window, creating it first if the app started in the tray
@@ -646,30 +765,40 @@ fn show_main(app: &AppHandle) -> bool {
     false
 }
 
-const SHOW_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\FinalsReplayShow");
-
 /// Another launch (Start menu, shortcut) signals the running instance to
 /// show its window, whether or not one exists yet.
 fn listen_for_show(app: AppHandle) {
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-    let Ok(ev) = (unsafe { CreateEventW(None, false, false, SHOW_EVENT) }) else { return };
-    let ev = ev.0 as usize;
-    std::thread::spawn(move || loop {
-        let h = windows::Win32::Foundation::HANDLE(ev as *mut _);
-        unsafe { WaitForSingleObject(h, INFINITE) };
-        let a = app.clone();
+    #[cfg(target_os = "linux")]
+    let app_for_bookmark = app.clone();
+    let a = app.clone();
+    let show = move || {
+        let a = a.clone();
         let _ = app.run_on_main_thread(move || {
             show_main(&a);
         });
-    });
-}
-
-fn signal_running_instance() {
-    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
-    unsafe {
-        if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, SHOW_EVENT) {
-            let _ = SetEvent(h);
-        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    finals_core::platform::listen_for_show(show);
+    // `finals-replay --bookmark`, bound to a key in the compositor, adds a
+    // bookmark to the game being recorded without the game losing focus.
+    #[cfg(target_os = "linux")]
+    {
+        let a = app_for_bookmark;
+        let a2 = a.clone();
+        finals_core::platform::listen_all(
+            show,
+            move || {
+                let _ = a.state::<AppState>().engine.tx.send(Command::Bookmark);
+            },
+            move || {
+                // Time of the press, taken before anything else is asked.
+                let press_ms = finals_core::clock::now_ms();
+                let (reply, answer) = crossbeam_channel::bounded(1);
+                a2.state::<AppState>().engine.tx.send(Command::Clip { press_ms, reply }).map_err(|_| "the recorder isn't running".to_string())?;
+                // The engine looks at its commands about every 100 ms.
+                answer.recv_timeout(std::time::Duration::from_millis(900)).map_err(|_| "the recorder didn't answer".to_string())?
+            },
+        );
     }
 }
 
@@ -678,10 +807,36 @@ fn main() {
     std::panic::set_hook(Box::new(|info| {
         log::error!("panic: {info}");
     }));
-    if !single_instance() {
+    // A key bound to `finals-replay --bookmark` only asks the running copy.
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|a| a == "--bookmark") {
+        if let Err(e) = finals_core::platform::signal_bookmark() {
+            log::warn!("couldn't reach the running instance: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // A key bound to `finals-replay --clip` asks the running copy to save a clip and
+    // says whether it did: 0 taken, 2 refused (not recording a match), 1 no
+    // running copy or no answer. Nothing is printed: a wrapper uses the status.
+    #[cfg(target_os = "linux")]
+    if std::env::args().any(|a| a == "--clip") {
+        std::process::exit(match finals_core::platform::request_clip() {
+            Ok(finals_core::platform::ClipAnswer::Accepted) => 0,
+            Ok(finals_core::platform::ClipAnswer::Refused(why)) => {
+                log::info!("clip refused: {why}");
+                2
+            }
+            Err(e) => {
+                log::info!("clip: {e}");
+                1
+            }
+        });
+    }
+    if !finals_core::platform::single_instance() {
         log::warn!("another instance is already running");
         if !finals_core::autostart::started_in_tray(std::env::args()) {
-            signal_running_instance();
+            finals_core::platform::signal_running_instance();
         }
         return;
     }
@@ -698,18 +853,22 @@ fn main() {
     // From the Run entry: stay in the tray (setup still shows on a first run).
     // After an update the new version opens its window, even if the old one
     // was started from the Run entry.
+    #[cfg(windows)]
     let after_update = finals_core::updates::take_marker();
+    #[cfg(not(windows))]
+    let after_update = false;
     let tray_start = finals_core::autostart::started_in_tray(std::env::args()) && settings.setup_done && !after_update;
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
-            let root = ctx.app_handle().try_state::<AppState>().map(|s| s.settings.lock().recordings_dir.clone());
-            std::thread::spawn(move || match root {
-                Some(root) => responder.respond(media_response(&root, &req)),
-                None => responder.respond(tauri::http::Response::builder().status(503).body(Vec::new()).unwrap()),
-            });
-        })
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build()).register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
+        let root = ctx.app_handle().try_state::<AppState>().map(|s| s.settings.lock().recordings_dir.clone());
+        std::thread::spawn(move || match root {
+            Some(root) => responder.respond(media_response(&root, &req)),
+            None => responder.respond(tauri::http::Response::builder().status(503).body(Vec::new()).unwrap()),
+        });
+    });
+    builder
         .setup(move |app| {
             let handle = app.handle().clone();
             let _ = std::fs::create_dir_all(&settings.recordings_dir);
@@ -753,14 +912,25 @@ fn main() {
                 EngineEvent::GameDetected => {
                     let _ = h2.emit("game-detected", ());
                 }
+                EngineEvent::ClipsChanged => {
+                    let _ = h2.emit("clips-changed", ());
+                }
             });
             let eng = engine::start(settings.clone(), on_event);
             // `--overhead-test`: run the overhead test as soon as the game is up.
             if std::env::args().any(|a| a == "--overhead-test") {
                 let _ = eng.tx.send(Command::OverheadTest);
             }
-            app.manage(AppState { settings: Mutex::new(settings.clone()), engine: eng, open_game: Mutex::new(None), exporting: Arc::new(Mutex::new(None)), update: Mutex::new(None), updating: Default::default(), mic_test: Mutex::new(None) });
+            #[cfg(target_os = "linux")]
+            let media = {
+                let h = handle.clone();
+                finals_core::media_http::MediaServer::start(Arc::new(move || {
+                    h.try_state::<AppState>().map(|s| s.settings.lock().recordings_dir.clone()).unwrap_or_default()
+                }))?
+            };
+            app.manage(AppState { settings: Mutex::new(settings.clone()), engine: eng, open_game: Mutex::new(None), exporting: Arc::new(Mutex::new(None)), mic_test: Mutex::new(None), #[cfg(windows)] update: Mutex::new(None), #[cfg(windows)] updating: Default::default(), #[cfg(target_os = "linux")] media });
             listen_for_show(handle.clone());
+            #[cfg(windows)]
             watch_for_updates(handle.clone());
             if !tray_start {
                 show_main(&handle);
@@ -817,6 +987,7 @@ fn main() {
             get_status,
             take_open_game,
             export_game,
+            save_report_png,
             get_settings,
             save_settings,
             list_mics,
@@ -831,6 +1002,7 @@ fn main() {
             align_session,
             map_art,
             delete_session,
+            delete_footage,
             update_event,
             set_event_who,
             add_event,
@@ -840,19 +1012,39 @@ fn main() {
             start_overhead_test,
             open_path,
             open_config_dir,
-            open_support,
             reveal_file,
+            #[cfg(target_os = "linux")]
+            list_clips,
+            #[cfg(target_os = "linux")]
+            rename_clip,
+            #[cfg(target_os = "linux")]
+            delete_clip,
+            #[cfg(target_os = "linux")]
+            export_clip,
+            #[cfg(target_os = "linux")]
+            hotkey_status,
+            #[cfg(target_os = "linux")]
+            hotkey_from_event,
+            #[cfg(target_os = "linux")]
+            hotkey_conflict,
+            #[cfg(target_os = "linux")]
+            hotkey_apply,
             app_version,
+            app_info,
+            #[cfg(windows)]
             get_update,
+            #[cfg(windows)]
             check_update,
+            #[cfg(windows)]
             install_update,
+            #[cfg(windows)]
             open_release_notes
         ])
         .run(tauri::generate_context!())
         .expect("error while running Finals Replay");
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod media_tests {
     use super::*;
 

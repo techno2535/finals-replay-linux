@@ -15,8 +15,8 @@
     <div id="status-pill" class="pill pill-idle"><span class="dot"></span><span class="label">Starting…</span></div>
     <nav class="nav">
       <button id="update-btn" class="update-btn" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button>
-      <button id="kofi" class="kofi icon" title="Support on Ko-fi" aria-label="Support on Ko-fi"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h13v7a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5V6z" fill="currentColor"/><path d="M17 8h1.5a3 3 0 0 1 0 6H17" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10.5 15.2l-2.6-2.5a1.6 1.6 0 0 1 2.3-2.2l.3.3.3-.3a1.6 1.6 0 0 1 2.3 2.2z" fill="var(--kofi-heart)"/></svg></button>
       <a href="#/" data-route="dashboard">Games</a>
+      <a href="#/clips" data-route="clips" id="nav-clips" hidden>Clips</a>
       <a href="#/settings" data-route="settings">Settings</a>
     </nav>
     <div class="winctl">
@@ -27,6 +27,7 @@
   </header>
   <main id="app"></main>
   <div id="toast" class="toast" hidden></div>
+  <script src="report-export.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

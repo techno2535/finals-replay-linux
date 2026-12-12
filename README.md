@@ -1,195 +1,261 @@
-# Finals Replay
+# Finals Replay for Linux
 
-A lightweight auto-recorder and match reporter for THE FINALS. It stands in for a
-replay system from your own point of view: every game you play is recorded, read
-and turned into a report with the full footage, your elims, deaths, assists and
-revives on a timeline, the whole lobby's scoreboard, and your ranked progress.
+An auto-recorder and match reporter for THE FINALS on Linux. Every game you play
+is recorded and read as it happens. Each one becomes a report with:
 
-It runs in the tray and needs nothing from you during a game. If you'd like, it 
-starts at Windows startup directly to the tray, and pops up into view after you've
-played a match, ready to review. The detection doesn't care what quality you record
-at, since it happens with the pre-processed frames while you're playing. The app 
-records first and works out what happened as it goes.
+- the full footage;
+- your elims, deaths, assists and revives on a timeline;
+- the whole lobby's scoreboard and your team's tournament scorecard;
+- your ranked progress.
 
-Written in Rust on native Windows APIs. No Python, Node, ffmpeg or OCR models are bundled.
+It sits in the tray and needs nothing from you during a game.
 
-![Games list](docs/screenshots/dashboard.png)
+This is a Linux port of [Finals Replay](https://github.com/QuentinSoftpaw/finals-replay)
+by **QuentinSoftpaw**. The detection, the reports and the interface are their
+work. This port replaces everything that was Windows-only:
 
-## Features
+- screen capture;
+- video encoding;
+- audio;
+- text recognition;
+- tray, autostart and hotkeys.
 
-- **Automatic recording.** Recording starts when THE FINALS is running and you 
-  leave the main menu, it pauses in the menu, and it groups footage into one 
-  report per game (all rounds of a tournament together).
-- **Replay.** One timeline per round or for the whole game. Click any elim, death,
-  assist or revive to jump just before it. "You" and "Team" views, a live feed,
-  bookmarks, fullscreen with an overlay timeline, keyboard controls. Export a
-  game as a single video file.
-- **Stats.** Your numbers per round, combat/support/objective scores, team cash,
-  and the full lobby: every team's players with E/A/D/R and scores, including
-  leavers and backfillers with their join and leave times.
-- **Accuracy checks.** Killfeed, popups and the death screen are read separately
-  and merged. Each time you open the scoreboard, the app checks its own count
-  against it and marks readings as confirmed, doubtful or missed. You can fix
-  anything by hand, and saved games are rebuilt when the detection logic improves.
-- **Ranked.** Placement, RS change (base plus performance bonus) and your rank
-  score over time, read from the pre-game and results screens. From Diamond 1 up
-  it shows where your RS places you on the public leaderboard, and Ruby when
-  you're in the Top 500.
-- **Any setup.** Works at any resolution, aspect ratio (16:9, 16:10, 21:9, 32:9,
-  4:3) and HUD scale. The app reads the game's own display settings from the save
-  file.
-- **Light on the game.** Measured on my PC (RTX 3070 Ti, CPU-bound in
-  game) it costs about 1 ms per frame in total, with no change to 1% lows. Settings 
-  has a built-in overhead test if you want - I used it in testing and thought I'd 
-  leave it in :)
-- **Storage limit.** When footage goes over the limit, the oldest games lose their
-  video first. Their reports and stats are kept.
+It also adds a few things of its own. The original's history is kept in this
+repository below the port's commit. The project is not affiliated with or
+endorsed by QuentinSoftpaw or Embark Studios.
 
-![Replay of a ranked game](docs/screenshots/replay.png)
+## Requirements
 
-| Scoreboard under the replay | Stats |
-|---|---|
-| ![Replay with the scoreboard](docs/screenshots/replay-scoreboard.png) | ![Stats](docs/screenshots/stats.png) |
+- **Arch Linux** or an Arch-based distribution (such as Omarchy, EndeavourOS or
+  CachyOS). The package is built for pacman.
+- **Hyprland.** Capture uses Hyprland's `ext-image-copy-capture` window source.
+  GNOME, KDE and X11 are not supported.
+- **PipeWire** for audio.
+- A **GPU with VA-API H.264 encoding** and Mesa drivers.
+- THE FINALS running through **Steam with Proton**.
 
-## Getting started
+It has been tested on one machine: an AMD RX 9070 with Mesa, at 3440x1440. NVIDIA
+and Intel GPUs are untested. Reports from other setups are very welcome.
 
-1. Download `Finals Replay_<version>_x64-setup.exe` from
-   [Releases](../../releases) and run it. It installs for your user only (no
-   admin prompt) and adds Finals Replay to the Start menu.
-2. The first launch shows a short setup: your in-game name, recording quality,
-   which games to record, the storage limit and whether to start with Windows.
-   Every choice has a sensible default, so it can be skipped. Your name is how
-   the app tells your elims and deaths apart from everyone else's; it can also
-   be set later in **Settings**.
-3. Play. The app waits in the tray, and reports show up under **Games** when
-   each game ends.
+## Install
 
-With **Start with Windows** on (the default), the app launches hidden in the
-tray at sign-in, so nothing needs opening before a game. It can be turned off in
-Settings, or in Windows' Startup apps. Uninstall from Settings → Apps.
+Paste this into a terminal:
 
-New versions show as an **Update** button in the top bar. One click downloads
-the signed installer, closes the app cleanly and starts the new version. It
-waits while a game is being recorded, and checking can be turned off in Settings.
+```sh
+curl -fsSL https://raw.githubusercontent.com/techno2535/finals-replay-linux/main/install.sh | bash
+```
 
-Requires Windows 11 (Windows 10 is untested) with the English language pack (for Windows' built-in
-text recognition) and WebView2 (included with Windows 11).
+The script:
 
-## Settings
+1. downloads the newest release package;
+2. checks its SHA-256 checksum;
+3. installs it with pacman, which asks for your password and pulls in the
+   dependencies.
 
-| Setting | Default | |
-|---|---|---|
-| Recording quality | Low | Low 720p30 (~1.2 GB/h), Medium 900p30 (~2.3 GB/h), High 1080p60 (~4.5 GB/h), Max up to 1440p120 (~18 GB/h; not recommended) |
-| Games to record | All | All, ranked only, or a custom set of modes |
-| Storage limit | 40 GB | |
-| Recordings folder | `%USERPROFILE%\Videos\Finals Replay` | |
-| Game audio | On | System audio (no microphone) |
-| Check for new versions | On | Asks GitHub for the latest release at launch and every 6 hours |
-| Capture engine | Hardware | Standard is the fallback, and is used automatically if Hardware fails or its footage doesn't play back on your graphics card |
+Run the same command again to update. [install.sh](install.sh) is short, so you
+can read it first.
 
-## How it works
+**Other ways to install:**
+
+- **By hand:** download the `.pkg.tar.zst` from [Releases](../../releases) and
+  run `sudo pacman -U finals-replay-*.pkg.tar.zst`.
+- **From source:** run `cd packaging/arch && makepkg -si` in a checkout, or add
+  `-s -- --source` after `bash` in the command above.
+  - The build takes a few minutes.
+  - It downloads the three OCR model files, which are SHA-256 pinned and about
+    12 MB in total.
+  - See [packaging/arch/README.md](packaging/arch/README.md).
+
+**Getting started:**
+
+1. Start **Finals Replay** from your app launcher.
+2. Enter your in-game name in the first-run setup. This is how the app tells your
+   elims and deaths apart from everyone else's.
+3. Play.
+
+The app waits in the tray, and reports show up under **Games** when each game
+ends. With **Start on login** on, it starts hidden in the tray when you log in.
+This uses an XDG autostart entry, `~/.config/autostart/finals-replay.desktop`.
+
+To uninstall, run `sudo pacman -R finals-replay`. Your recordings and settings
+stay until you delete them.
+
+## What it does
+
+- **Records automatically.**
+  - Recording starts when you leave the main menu and pauses in menus.
+  - Footage is grouped into one report per game, with all rounds of a tournament
+    together.
+- **Replay.**
+  - Use one timeline per round or one for the whole game.
+  - Click any event to jump to just before it.
+  - Switch between "You" and "Team" views.
+  - It has a live feed, bookmarks, fullscreen with an overlay timeline, and
+    keyboard controls.
+  - You can export a game as a single video.
+- **Stats.**
+  - Your numbers per round, and your combat, support and objective scores.
+  - The full lobby: every player with their elims, assists, deaths, revives and
+    scores, including leavers and backfills.
+- **Team scorecard.** The team's tournament stats as the game shows them on its
+  **TEAM PERFORMANCE** tab:
+  - combat, objective and support score;
+  - elims, assists, deaths, revives and objectives.
+
+  Each stat's best value is highlighted, and the team's total is shown. If you
+  never opened that tab, the scorecard is summed from the scoreboards instead.
+  **Copy summary** and **Save image** include it.
+- **Ranked.** The app tracks:
+  - your placement;
+  - your RS change, split into base change and performance bonus;
+  - your rank score over time.
+
+  It reconciles these from the pre-game screen, the scoreboard, the results
+  screen and your next game's starting RS. From Diamond 1 up, it also shows where
+  you sit on the public leaderboard.
+- **Accuracy checks.**
+  - The killfeed, popups and the death screen are read separately and then
+    merged.
+  - Every time you open the scoreboard, the app checks its own counts against it.
+  - Anything can be corrected by hand.
+- **Clips.** A hotkey saves the last 10 to 120 seconds (30 by default) as its own
+  MP4. It also marks the moment on the game's timeline and lists it on the Clips
+  page.
+- **Storage limit.** When footage goes over the limit (40 GB by default), the
+  oldest games lose their video first. Their reports and stats are kept. Clips
+  are never removed.
+
+## How it works on Linux
 
 ```
- game window ──► capture (WGC) ──► GPU ──► H.264 encoder ──► 2-minute MP4 chunks
-                     │
-                     └─► ~3 fps frames ──► text recognition (HUD regions) ──► detector ──► game state ──► report
- WASAPI loopback ───────────────────────────────────────► encoder (audio)
+Hyprland (ext-image-copy-capture of the game window only)
+   │  DMA-BUF frames
+   ├──► VA-API H.264 (GStreamer vah264enc) ──► crash-safe 2-minute MP4 chunks
+   │                                               ▲
+   │    the game's own PipeWire audio stream ──────┘   (+ optional microphone)
+   │
+   └──► a few frames a second ──► PaddleOCR (ONNX Runtime) ──► detector ──► report
 ```
 
 | Piece | How |
 |---|---|
-| Game detection | Watches for `Discovery*.exe` and its window. Read-only: nothing touches the game process |
-| Capture | Windows Graphics Capture of the game window (no yellow border, no cursor) |
-| Encoding | Media Foundation hardware H.264 (your GPU's encoder) and AAC, in MP4 chunks |
-| Audio | WASAPI loopback of the default output device, gap-filled to stay in sync |
-| Screen reading | Windows' built-in OCR (`Windows.Media.Ocr`) on HUD and menu regions |
-| Layout | Reads UI aspect ratio, HUD aspect ratio and HUD scale from the game's saved options and maps every frame onto a 1920×1080 reference |
-| UI | Tauri 2 (WebView2) with a plain HTML/JS front end |
+| Finding the game | Watches for the Proton game process and its Hyprland window. It only reads; nothing touches the game. |
+| Capture | Hyprland's foreign-toplevel image capture of the game window: no portal dialog, no cursor, any workspace or monitor. |
+| Encoding | GStreamer with VA-API on the GPU, in MP4 chunks that stay playable if the app or the PC crashes. |
+| Audio | Only the game's PipeWire stream, so Discord and music stay out of the footage. A microphone can be mixed in. |
+| Reading the HUD | PaddleOCR detection and recognition models, run with ONNX Runtime (statically linked) on the CPU at low priority. |
+| Layout | Reads the game's display and HUD settings from its Proton prefix and maps every frame onto a 1920×1080 reference. |
+| Interface | Tauri 2 (WebKitGTK) with a tray icon. |
 
-Detection is built in layers, with text recognition as raw input only: where text
-can appear, repeated reads, game state (including the match clock), cross-checks
-between sources, and healing from later evidence. The layers are described at the
-top of [`app/src/lib.rs`](app/src/lib.rs).
+The app is built to leave the game alone:
 
-- **A crash loses at most one chunk.** Unfinished games are autosaved every 20
-  seconds and recovered on the next launch.
-- **Footage outside games** is kept for 4 minutes as a pre-roll buffer, then deleted.
-- **Ranked RS** is reconciled from every reading available: the pre-game screen,
-  the in-match scoreboard, the results screen, and the next game's starting RS.
+- recognition runs at low CPU priority;
+- encoding happens on the GPU.
 
-## Building from source
+[PORTING.md](PORTING.md) has the design rules for the port and the details.
 
-```powershell
-cd app
-cargo build --release
-```
+## Hotkeys
 
-This produces `app\target\release\finals-replay.exe` (runs portable) and the
-`hud-replay` developer tool. `app\ship.ps1 -Notes "..."` builds and drops a
-side-by-side build in `dist\builds\<time>\`; add `-Installer` to build the
-installer too (needs the Tauri CLI: `cargo install tauri-cli --version "^2"`).
+The app does not grab keys itself. Its keys are Hyprland binds that talk to the
+running app.
 
-Releases: bump the version in `app/Cargo.toml` and `app/tauri.conf.json`, then
-push a matching tag (`git tag v0.3.0`, then `git push origin v0.3.0`). GitHub
-Actions builds the installer, signs it for the updater and attaches it with
-`latest.json` to a draft release. Installed apps are offered the update once the
-release is published. Signing needs the private key: locally at
-`%USERPROFILE%\.tauri\finals-replay.key`, and on GitHub as the
-`TAURI_SIGNING_PRIVATE_KEY` repository secret.
+- **Clip key:** choose a key under **Settings → Clip key**. The app then:
+  1. writes `~/.config/hypr/finals-replay.lua`;
+  2. asks before adding one guarded line to your `hyprland.lua` that loads it;
+  3. reloads Hyprland, and puts the old files back if the reload reports config
+     errors.
 
-Tests: `cargo test --lib` in `app`.
+  When no match is being recorded, the key can run a fallback command instead,
+  such as your own replay-buffer clipper. Set that command in Settings or with
+  `$FINALS_CLIP_FALLBACK`.
+- **Bookmark key:** bind any key to `finals-replay --bookmark` yourself, for
+  example:
+  - in plain Hyprland: `bind = , F9, exec, finals-replay --bookmark`;
+  - in Omarchy's `bindings.lua`:
+    `o.bind("F9", "Finals Replay bookmark", "finals-replay --bookmark")`.
 
-## Developer tools
+## Settings
 
-All HUD regions and text patterns live in [`app/assets/hud_profile.json`](app/assets/hud_profile.json).
-A copy at `%APPDATA%\FinalsReplay\hud_profile.json` overrides it without rebuilding.
-
-With **Diagnostics captures** on, each game saves frames, every text-recognition
-result and the game's layout to `<recordings>\diagnostics\<date>\`. `hud-replay`
-re-runs detection over them offline:
-
-```
-hud-replay replay <diagnostics folder> --player NAME [--reocr]   re-run detection (optionally re-read saved frames)
-hud-replay ocr <screenshot> --player NAME                         dump every region's text and signals
-hud-replay rebuild <session.json> [out.json]                      re-process a saved report
-hud-replay layouts <frame folders> [--hud-sized]                  check reading at other resolutions and aspect ratios
-hud-replay capture-test <process.exe> <secs> <out dir>            exercise capture, encoding and audio on any window
-```
-
-`app/tools/score_reports.py` scores saved reports against the scoreboards they
-read, and `app/tools/diff_reports.py` compares two sets of reports.
-
-The UI can be developed in a browser with a mock backend: serve the repository
-root (`python devtest/range_server.py 8765 .`) and open `http://localhost:8765/ui/index.html`.
+| Setting | Default | Options and notes |
+|---|---|---|
+| Recording quality | Low | Low is 720p30, Medium 900p30, High 1080p60, Max up to 1440p120. |
+| Games to record | All | All, ranked only, or a chosen set of modes. |
+| Storage limit | 40 GB | Footage over the limit is removed oldest first; reports are kept. |
+| Recordings folder | `~/Videos/Finals Replay` | Uses your XDG Videos folder. |
+| Game audio | On | Microphone is off by default; it has its own volume and a test. |
+| Diagnostics captures | On, 3 GB cap | Saves frames and OCR results for each game, so detection can be re-run later. |
+| Start on login | On | |
 
 ## Files
 
-- Settings and logs: `%APPDATA%\FinalsReplay\` (`settings.json`, `logs\app.log`)
-- Recordings: `%USERPROFILE%\Videos\Finals Replay\` (`chunks\`, `sessions\`,
-  `diagnostics\`, `ranked_history.json`)
+- **Settings and logs:** `~/.config/FinalsReplay/` (`settings.json`,
+  `logs/app.log`).
+- **Recordings:** `~/Videos/Finals Replay/`, with these folders and files:
+  - `chunks/`
+  - `sessions/` (one JSON report per game)
+  - `clips/`
+  - `diagnostics/`
+  - `ranked_history.json`
 
-## Support
+## Known limitations
 
-If Finals Replay is useful to you, you can [support me on Ko-fi](https://ko-fi.com/quentinsoftpaw).
+- It is Hyprland only, and has been tested on one machine with one GPU.
+- Detection was tuned on 3440x1440 (21:9) footage. Other resolutions and aspect
+  ratios use the original's layout logic but have had less testing on Linux.
+- There is no auto-update. Re-run the install command to update.
+- Most of the original's OCR test fixtures were removed from this repository
+  because they show other players' names.
+
+## Building and developing
+
+```sh
+cd app
+cargo build --release      # target/release/finals-replay and the hud-replay tool
+cargo test --lib
+```
+
+All HUD regions and text patterns are in
+[`app/assets/hud_profile.json`](app/assets/hud_profile.json). A copy at
+`~/.config/FinalsReplay/hud_profile.json` overrides it without a rebuild.
+
+`hud-replay` re-runs detection offline:
+
+```
+hud-replay replay <diagnostics folder> --player NAME [--reocr]   re-run detection over a saved game
+hud-replay ocr <screenshot> --player NAME                         dump every region's text and signals
+hud-replay vod <video.mp4> --player NAME                          run detection over any recording
+hud-replay rebuild <session.json> [out.json]                      re-process a saved report
+hud-replay team-backfill <recordings> [--session ID] [--write]    add team scorecards to games recorded before it existed
+hud-replay health <chunks folder | file.mp4>                      check recorded footage
+```
+
+`team-backfill` only prints what it found unless you pass `--write`. With
+`--write`, it first saves each report it changes as `<id>.json.bak-team`. It
+refuses to run while the game is running.
+
+## Reporting issues
+
+Open an issue with:
+
+- your GPU and driver;
+- your Hyprland version;
+- what you did;
+- `~/.config/FinalsReplay/logs/app.log`.
+
+Please don't attach screenshots that show other players' names.
 
 ## License
 
-Copyright (C) 2026 QuentinSoftpaw
+Finals Replay is copyright © 2026 QuentinSoftpaw. The Linux port is copyright ©
+2026 techno2535. Both are free software under the **GNU General Public License
+v3.0 or later**; see [LICENSE](LICENSE).
 
-Finals Replay is free software: you can redistribute it and/or modify it under
-the terms of the GNU General Public License as published by the Free Software
-Foundation, either version 3 of the License, or (at your option) any later
-version. It is distributed in the hope that it will be useful, but WITHOUT ANY
-WARRANTY; see [LICENSE](LICENSE) for the full terms.
+These are not covered by that license:
 
-Not covered by that license:
+- **The Saira fonts** in `ui/fonts` are under the SIL Open Font License; see
+  `ui/fonts/OFL.txt`.
+- **The rank icons and other THE FINALS artwork** belong to Embark Studios. They
+  are included only to match the game's look.
 
-- The Saira fonts in `ui/fonts` are under the SIL Open Font License (see
-  `ui/fonts/OFL.txt`).
-- The rank icons in `ui/img/ranks` and other THE FINALS artwork belong to Embark
-  Studios and are included only to match the game's look.
-
----
-
-Finals Replay is a fan project and isn't affiliated with or endorsed by Embark Studios.
-THE FINALS is a trademark of Embark Studios AB.
+THE FINALS is a trademark of Embark Studios AB. This is a fan project and isn't
+affiliated with or endorsed by Embark Studios.

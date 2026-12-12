@@ -10,11 +10,16 @@
 //! checked against them and rewritten afterwards. Everything is forwarded to
 //! the real sink unchanged.
 
+#[cfg(windows)]
 use std::sync::Arc;
 
+#[cfg(windows)]
 use parking_lot::Mutex;
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::*;
+#[cfg(windows)]
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+#[cfg(windows)]
 use windows::core::{GUID, HRESULT, IUnknown, Interface, Ref, Result, implement};
 
 /// Frames whose NAL types are recorded.
@@ -53,6 +58,7 @@ impl Tapped {
     }
 }
 
+#[cfg(windows)]
 /// Wraps `inner` (an MP4 sink): returns the sink to hand the sink writer and
 /// what it will have seen.
 pub fn tap(inner: IMFMediaSink) -> Result<(IMFMediaSink, Arc<Mutex<Tapped>>)> {
@@ -62,6 +68,7 @@ pub fn tap(inner: IMFMediaSink) -> Result<(IMFMediaSink, Arc<Mutex<Tapped>>)> {
     Ok((sink, seen))
 }
 
+#[cfg(windows)]
 #[implement(IMFFinalizableMediaSink, IMFMediaSink, IMFClockStateSink)]
 struct TapSink {
     inner: IMFMediaSink,
@@ -71,6 +78,7 @@ struct TapSink {
     seen: Arc<Mutex<Tapped>>,
 }
 
+#[cfg(windows)]
 impl TapSink {
     /// The wrapper for an inner stream; only the first video stream is tapped.
     fn wrap(&self, s: IMFStreamSink) -> Result<IMFStreamSink> {
@@ -86,6 +94,7 @@ impl TapSink {
     }
 }
 
+#[cfg(windows)]
 impl IMFMediaSink_Impl for TapSink_Impl {
     fn GetCharacteristics(&self) -> Result<u32> {
         unsafe { self.inner.GetCharacteristics() }
@@ -121,6 +130,7 @@ impl IMFMediaSink_Impl for TapSink_Impl {
     }
 }
 
+#[cfg(windows)]
 impl IMFFinalizableMediaSink_Impl for TapSink_Impl {
     fn BeginFinalize(&self, cb: Ref<IMFAsyncCallback>, state: Ref<IUnknown>) -> Result<()> {
         unsafe { self.fin.BeginFinalize(cb.as_ref(), state.as_ref()) }
@@ -130,6 +140,7 @@ impl IMFFinalizableMediaSink_Impl for TapSink_Impl {
     }
 }
 
+#[cfg(windows)]
 impl IMFClockStateSink_Impl for TapSink_Impl {
     fn OnClockStart(&self, t: i64, off: i64) -> Result<()> {
         unsafe { self.inner.cast::<IMFClockStateSink>()?.OnClockStart(t, off) }
@@ -148,12 +159,14 @@ impl IMFClockStateSink_Impl for TapSink_Impl {
     }
 }
 
+#[cfg(windows)]
 #[implement(IMFStreamSink, IMFMediaEventGenerator)]
 struct TapStream {
     inner: IMFStreamSink,
     seen: Option<Arc<Mutex<Tapped>>>,
 }
 
+#[cfg(windows)]
 impl IMFMediaEventGenerator_Impl for TapStream_Impl {
     fn GetEvent(&self, flags: MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS) -> Result<IMFMediaEvent> {
         unsafe { self.inner.GetEvent(flags) }
@@ -169,6 +182,7 @@ impl IMFMediaEventGenerator_Impl for TapStream_Impl {
     }
 }
 
+#[cfg(windows)]
 impl IMFStreamSink_Impl for TapStream_Impl {
     fn GetMediaSink(&self) -> Result<IMFMediaSink> {
         unsafe { self.inner.GetMediaSink() }

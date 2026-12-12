@@ -17,34 +17,52 @@
 //!
 //! Anything that fails here makes capture fall back to the Standard engine.
 
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::Arc;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
 use std::thread::JoinHandle;
 
+#[cfg(windows)]
 use anyhow::{Context, Result, anyhow};
+#[cfg(windows)]
 use crossbeam_channel::{Receiver, Sender, unbounded};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D};
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::*;
+#[cfg(windows)]
 use windows::Win32::System::Variant::VARIANT;
+#[cfg(windows)]
 use windows::core::{GUID, HSTRING, Interface, implement};
 
+#[cfg(windows)]
 use crate::encoder::{AUDIO_BLOCK, AUDIO_CHANNELS, AUDIO_RATE, EncoderConfig, SlotFlag};
 
+#[cfg(windows)]
 /// D3D11 objects handed between threads. The device is created by
 /// windows-capture and made multithread-protected before use here.
 pub struct SendDevice(pub ID3D11Device);
+#[cfg(windows)]
 unsafe impl Send for SendDevice {}
+#[cfg(windows)]
 unsafe impl Sync for SendDevice {}
 
+#[cfg(windows)]
 struct SendTex(ID3D11Texture2D);
+#[cfg(windows)]
 unsafe impl Send for SendTex {}
 
+#[cfg(windows)]
 enum Msg {
     Video(SendTex, i64, i64, SlotFlag),
     Audio(Vec<u8>, i64, i64),
 }
 
+#[cfg(windows)]
 struct Writer {
     w: IMFSinkWriter,
     video: u32,
@@ -56,8 +74,10 @@ struct Writer {
     header: Option<Vec<u8>>,
     tapped: Option<Arc<parking_lot::Mutex<crate::sink_tap::Tapped>>>,
 }
+#[cfg(windows)]
 unsafe impl Send for Writer {}
 
+#[cfg(windows)]
 pub struct HwEncoder {
     tx: Option<Sender<Msg>>,
     thread: Option<JoinHandle<Result<()>>>,
@@ -70,11 +90,13 @@ pub struct HwEncoder {
     frame_dur: i64,
 }
 
+#[cfg(windows)]
 /// Allocator callback of an `IMFTrackedSample`: MF has released the sample,
 /// so the ring texture inside it may be overwritten.
 #[implement(IMFAsyncCallback)]
 struct Release(SlotFlag);
 
+#[cfg(windows)]
 impl IMFAsyncCallback_Impl for Release_Impl {
     fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> windows::core::Result<()> {
         Err(windows::Win32::Foundation::E_NOTIMPL.into())
@@ -85,6 +107,7 @@ impl IMFAsyncCallback_Impl for Release_Impl {
     }
 }
 
+#[cfg(windows)]
 fn mf_start() -> Result<()> {
     use std::sync::OnceLock;
     static STARTED: OnceLock<bool> = OnceLock::new();
@@ -95,6 +118,7 @@ fn mf_start() -> Result<()> {
     if ok { Ok(()) } else { Err(anyhow!("Media Foundation unavailable")) }
 }
 
+#[cfg(windows)]
 fn pack(a: u32, b: u32) -> u64 {
     ((a as u64) << 32) | b as u64
 }
@@ -158,12 +182,14 @@ impl HwTuning {
     }
 }
 
+#[cfg(windows)]
 /// PCI vendor id of the device's graphics card.
 fn vendor_of(device: &ID3D11Device) -> u32 {
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     unsafe { device.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|a| a.GetDesc()).map(|d| d.VendorId).unwrap_or(0) }
 }
 
+#[cfg(windows)]
 unsafe fn video_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
@@ -177,6 +203,7 @@ unsafe fn video_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMedi
     }
 }
 
+#[cfg(windows)]
 /// The transforms the sink writer put in front of the file for `stream`:
 /// each one's role and name, and the encoder's output headers.
 unsafe fn describe_chain(w: &IMFSinkWriter, stream: u32, header: Option<&[u8]>) -> String {
@@ -218,6 +245,7 @@ unsafe fn describe_chain(w: &IMFSinkWriter, stream: u32, header: Option<&[u8]>) 
     }
 }
 
+#[cfg(windows)]
 /// The H.264 encoder the sink writer put in front of `stream`.
 unsafe fn encoder_of(w: &IMFSinkWriter, stream: u32) -> Option<IMFTransform> {
     unsafe {
@@ -234,6 +262,7 @@ unsafe fn encoder_of(w: &IMFSinkWriter, stream: u32) -> Option<IMFTransform> {
     }
 }
 
+#[cfg(windows)]
 /// The encoder's current sequence header (`MF_MT_MPEG_SEQUENCE_HEADER`).
 unsafe fn encoder_header(w: &IMFSinkWriter, stream: u32) -> Option<Vec<u8>> {
     unsafe {
@@ -245,6 +274,7 @@ unsafe fn encoder_header(w: &IMFSinkWriter, stream: u32) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(windows)]
 unsafe fn attr_string(a: &IMFAttributes, key: &GUID) -> Option<String> {
     unsafe {
         let n = a.GetStringLength(key).ok()? as usize;
@@ -254,6 +284,7 @@ unsafe fn attr_string(a: &IMFAttributes, key: &GUID) -> Option<String> {
     }
 }
 
+#[cfg(windows)]
 unsafe fn audio_type(subtype: &GUID, bytes_per_sec: u32) -> Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
@@ -267,6 +298,7 @@ unsafe fn audio_type(subtype: &GUID, bytes_per_sec: u32) -> Result<IMFMediaType>
     }
 }
 
+#[cfg(windows)]
 impl HwEncoder {
     pub fn new(path: &Path, cfg: EncoderConfig, device: &ID3D11Device) -> Result<Self> {
         mf_start()?;
@@ -462,12 +494,14 @@ impl HwEncoder {
     }
 }
 
+#[cfg(windows)]
 impl Drop for HwEncoder {
     fn drop(&mut self) {
         drop(self.tx.take());
     }
 }
 
+#[cfg(windows)]
 fn run_writer(
     wr: Writer,
     rx: Receiver<Msg>,
@@ -538,6 +572,7 @@ fn run_writer(
     Ok(())
 }
 
+#[cfg(windows)]
 /// Checks a finished chunk's parameter sets against its first frames and
 /// what the encoder sent (`tapped`) or reported (`headers`), and rewrites the
 /// avcC when it's wrong and the right parameter sets are known (see
@@ -568,6 +603,7 @@ pub fn check_and_repair(path: &Path, headers: &[(&str, &[u8])], tapped: Option<&
     }
 }
 
+#[cfg(windows)]
 unsafe fn write_video(wr: &Writer, tex: &ID3D11Texture2D, ts: i64, dur: i64, slot: &SlotFlag) -> Result<()> {
     unsafe {
         let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false).context("MFCreateDXGISurfaceBuffer")?;
@@ -590,6 +626,7 @@ unsafe fn write_video(wr: &Writer, tex: &ID3D11Texture2D, ts: i64, dur: i64, slo
     }
 }
 
+#[cfg(windows)]
 unsafe fn write_audio(w: &IMFSinkWriter, stream: u32, pcm: &[u8], ts: i64, dur: i64) -> Result<()> {
     unsafe {
         let buf = MFCreateMemoryBuffer(pcm.len() as u32)?;
@@ -628,6 +665,7 @@ mod tests {
     }
 }
 
+#[cfg(windows)]
 #[cfg(test)]
 mod sink_tests {
     use super::*;

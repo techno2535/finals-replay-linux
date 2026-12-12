@@ -1,4 +1,4 @@
-//! User settings, persisted as JSON in %APPDATA%\FinalsReplay.
+//! User settings, persisted as JSON in the app's config folder (`platform::config_dir`).
 
 use std::path::{Path, PathBuf};
 
@@ -121,6 +121,20 @@ pub struct Settings {
     /// Look for a newer release on GitHub now and then.
     #[serde(default = "yes")]
     pub check_updates: bool,
+    /// How much footage a clip (`finals-replay --clip`) keeps, counted back
+    /// from the key press.
+    pub clip_seconds: u32,
+    /// The global clip key on Linux (Hyprland's name for it, e.g. "F8" or
+    /// "SUPER + SHIFT + R"); see `linux/hotkey.rs`.
+    #[serde(default = "default_clip_key")]
+    pub clip_key: String,
+    /// Command the clip key runs when no match is being recorded; empty for none.
+    #[serde(default)]
+    pub clip_fallback: String,
+}
+
+fn default_clip_key() -> String {
+    "F8".into()
 }
 
 fn yes() -> bool {
@@ -163,9 +177,7 @@ impl Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let videos = std::env::var_os("USERPROFILE")
-            .map(|p| PathBuf::from(p).join("Videos"))
-            .unwrap_or_else(|| PathBuf::from("."));
+        let videos = crate::platform::videos_dir();
         Self {
             player_name: String::new(),
             quality: Quality::Low,
@@ -190,9 +202,16 @@ impl Default for Settings {
             start_with_windows: true,
             setup_done: false,
             check_updates: true,
+            clip_seconds: DEFAULT_CLIP_SECONDS,
+            clip_key: default_clip_key(),
+            clip_fallback: String::new(),
         }
     }
 }
+
+/// `Settings::clip_seconds` default and limits.
+pub const DEFAULT_CLIP_SECONDS: u32 = 30;
+pub const CLIP_SECONDS_RANGE: (u32, u32) = (10, 120);
 
 /// See `Settings::engine_default`.
 pub const ENGINE_DEFAULT: u32 = 1;
@@ -201,10 +220,7 @@ pub const ENGINE_DEFAULT: u32 = 1;
 pub const DEFAULT_GAME_PROCESS: &str = "Discovery*.exe";
 
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("FinalsReplay")
+    crate::platform::config_dir()
 }
 
 impl Settings {
@@ -237,6 +253,7 @@ impl Settings {
         self.storage_cap_gb = self.storage_cap_gb.clamp(2.0, 10_000.0);
         self.diagnostics_cap_gb = self.diagnostics_cap_gb.clamp(0.2, 100.0);
         self.chunk_seconds = self.chunk_seconds.clamp(30, 600);
+        self.clip_seconds = self.clip_seconds.clamp(CLIP_SECONDS_RANGE.0, CLIP_SECONDS_RANGE.1);
         self.mic_volume = self.mic_volume.min(crate::audio_mix::MAX_MIC_VOLUME);
         // World Tour is now called Cashout.
         for m in &mut self.record_modes {
@@ -275,6 +292,28 @@ mod tests {
         assert!((Quality::Max.gb_per_hour() - 18.1).abs() < 0.1);
         let q: Quality = serde_json::from_str("\"max\"").unwrap();
         assert_eq!(q, Quality::Max);
+    }
+
+    /// Clips keep 30 s by default, settings saved before they existed get that,
+    /// and the setting stays within what the UI offers.
+    #[test]
+    fn clip_length_defaults_and_is_limited() {
+        assert_eq!(Settings::default().clip_seconds, 30);
+        let old: Settings = serde_json::from_str(r#"{"player_name":"X"}"#).unwrap();
+        assert_eq!(old.clip_seconds, 30);
+        for (set, got) in [(0, 10), (9, 10), (45, 45), (500, 120)] {
+            let s = Settings { clip_seconds: set, ..Settings::default() }.sanitized();
+            assert_eq!(s.clip_seconds, got);
+        }
+    }
+
+    /// The clip key is F8 with no fallback, also for settings saved before it.
+    #[test]
+    fn clip_key_defaults() {
+        let d = Settings::default();
+        assert_eq!((d.clip_key.as_str(), d.clip_fallback.as_str()), ("F8", ""));
+        let old: Settings = serde_json::from_str(r#"{"player_name":"X"}"#).unwrap();
+        assert_eq!((old.clip_key.as_str(), old.clip_fallback.as_str()), ("F8", ""));
     }
 
     /// A new install shows setup and starts with Windows; settings saved

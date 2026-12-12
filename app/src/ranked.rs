@@ -103,12 +103,22 @@ pub struct Ranked {
     /// Base change read off the post-match screen.
     #[serde(default)]
     pub base_read: Option<i32>,
+    /// Whether the base change was drawn as a loss (pink-red) rather than a
+    /// gain (yellow), when its colour was read.
+    #[serde(default)]
+    pub base_loss: Option<bool>,
     /// Performance bonus read off the post-match breakdown.
     #[serde(default)]
     pub perf_read: Option<i32>,
     /// Screenshot of the pre-game table (kept instead of footage of it).
     #[serde(default)]
     pub table_shot: Option<String>,
+    /// Team labels read with their seed and RS, counted (see `seeds`).
+    #[serde(default)]
+    pub seed_reads: Vec<crate::seeds::SeedTally>,
+    /// Every team's seed and RS, as the reads add up (`seed` is your own).
+    #[serde(default)]
+    pub team_seeds: Vec<crate::seeds::TeamSeed>,
 
     // ---- reconciled (written by `reconcile`)
     #[serde(default)]
@@ -239,6 +249,7 @@ impl Ranked {
         let mut place = read_place;
         let mut base = place.and_then(|p| self.table_base(p)).or(self.base_read);
         let start = self.start();
+        let mut sign_note = None;
         // "After" readings, most trusted first; the next game's pre-game RS is
         // static, the post-match total may have been caught mid-tick.
         let mut ends: Vec<(i32, PerfSource)> = Vec::new();
@@ -256,6 +267,47 @@ impl Ranked {
             ends.push((e, PerfSource::Total));
         }
         let ends_agree = self.rs_after_next.is_some() && self.rs_after_next == self.rs_after_read;
+        // The minus sign is sometimes lost in the finishing-position figure
+        // (7th place read as +995, 2026-12-11). Weighed by evidence, most
+        // trusted first: the table's row for the placement, a static end that
+        // fits one sign and not the other (the next lobby's RS, or one typed in), the figure's colour on the panel (losses are drawn
+        // pink-red, gains yellow), any other end that fits one sign, then
+        // 7th-8th, which loses RS in every table seen. 5th-6th can gain, so
+        // they are only noted. Colour comes after the static end: on a
+        // red-washed results screen the sample can land on the background
+        // (5th, 2026-12-11: -435 read as a gain from the red wash).
+        if let Some(b) = self.base_read.filter(|&b| b > 0) {
+            let row = read_place.and_then(|p| self.table_base(p));
+            let perf = self.perf_read.unwrap_or(0);
+            let chain_of = |static_only: bool| {
+                start.and_then(|s0| {
+                    let fits = |t: i32| ends.iter().any(|(e, src)| (!static_only || *src != PerfSource::Total) && plausible(e - s0 - t));
+                    match (fits(b + perf), fits(-b + perf)) {
+                        (false, true) => Some(true),
+                        (true, false) => Some(false),
+                        _ => None,
+                    }
+                })
+            };
+            let (settled, chain) = (chain_of(true), chain_of(false));
+            let (flip, why) = match (row, settled, self.base_loss, chain, read_place) {
+                (Some(t), ..) => (t < 0, "the table has it a loss"),
+                (None, Some(loss), ..) => (loss, "the RS after the match fits a loss"),
+                (None, None, Some(loss), ..) => (loss, "it is drawn as a loss"),
+                (None, None, None, Some(loss), _) => (loss, "the RS after fits a loss"),
+                (None, None, None, None, Some(p)) if p >= 7 => (true, "7th-8th place loses RS"),
+                _ => (false, ""),
+            };
+            if flip {
+                self.base_read = Some(-b);
+                sign_note = Some(format!("Base change read as +{b}; {why}, so it was -{b}"));
+            } else if read_place.is_some_and(|p| p >= 5) && row.is_none() && self.base_loss != Some(false) && chain != Some(false) && settled != Some(false) {
+                sign_note = Some(format!("Base change read as +{b}; the sign is unconfirmed (5th-6th can gain or lose RS)"));
+            }
+            if flip {
+                base = place.and_then(|p| self.table_base(p)).or(self.base_read);
+            }
+        }
         // The RS going in, read on screen, that fits no end with the table's
         // base, while where the last ranked game ended does: the reading is
         // what was misread (Fortune's scoreboard once read 23,440 for 27,273).
@@ -273,6 +325,9 @@ impl Ranked {
             .zip(start)
             .map(|(b, s)| format!("RS going in read as {b}; the last ranked game ended on {s}"));
         let mut chosen: Option<(i32, PerfSource)> = None;
+        if note.is_none() {
+            note = sign_note;
+        }
 
         if let Some(s) = start.filter(|_| !ends.is_empty()) {
             // 1. An end that fits the table base for the placement read.
@@ -334,7 +389,15 @@ impl Ranked {
 
         let (mut perf, mut source, mut after) = (None, None, None);
         let mut exact_total = None;
-        if let (Some((e, src)), Some(s), Some(b)) = (chosen, start, base) {
+        if let (Some((mut e, src)), Some(s), Some(b)) = (chosen, start, base) {
+            // PORT: the panel's count-up overshoots by 1 in observed games
+            // (2026-12-11 22-05-16, 22-18-36: panel +1, the sum right, confirmed
+            // by the next lobby). With start, base and bonus all known, a panel
+            // read within 1 of their sum yields to the sum. A static end
+            // (next lobby, manual) is never touched.
+            if let Some(sum) = self.perf_read.filter(|_| src == PerfSource::Total).map(|pr| s + b + pr).filter(|sum| (e - sum).abs() <= 1) {
+                e = sum;
+            }
             // Within the rounding, the bonus the game showed stands; the total
             // is still the shown RS change.
             perf = Some(match self.perf_read {
@@ -933,6 +996,117 @@ mod tests {
         assert_eq!((r(0).placement, r(0).rs_after, r(0).perf_bonus), (Some(7), Some(26_870), Some(48)));
         assert_eq!((r(1).start(), r(1).rs_after, r(1).total), (Some(26_870), Some(26_966), Some(96)));
         assert_eq!((r(2).start(), r(2).rs_after), (Some(26_966), Some(26_966 + 1051 + 32)));
+    }
+
+    #[test]
+    fn results_panel_echo_of_the_start_is_not_the_end() {
+        // Real case (2026-12-11): start 34,397 read before the session opened,
+        // the results panel's pre-count figure also 34,397, previous game
+        // ended on 34,145. The end is start + 178 + 31, not the echo.
+        let mut r = Ranked { placement_read: Some(3), base_read: Some(178), perf_read: Some(31), rs_after_read: Some(34_397), rs_prior: Some(34_145), ..Default::default() };
+        r.add_rs_before_read(34_397);
+        r.reconcile();
+        assert_eq!((r.rs_start, r.total, r.rs_after, r.check), (Some(34_397), Some(209), Some(34_606), Some(RsCheck::Agree)));
+    }
+
+    #[test]
+    fn lost_minus_on_a_losing_placement_is_restored() {
+        // Real case (2026-12-11 19:01): knocked out 7th, the panel's -995
+        // was read as 995, start 34,909 read before the session opened.
+        let mut r = Ranked { placement_read: Some(6), placement_standing: Some(7), base_read: Some(995), perf_read: Some(0), ..Default::default() };
+        r.add_rs_before_read(34_909);
+        r.reconcile();
+        assert_eq!((r.rs_start, r.base, r.total, r.rs_after), (Some(34_909), Some(-995), Some(-995), Some(33_914)));
+        assert!(r.note.is_some());
+        // A real positive base on a table that says so is left alone.
+        let mut w = Ranked { table: tb(&[1000, 700, 200, -100, -500, -500, -800, -800]), placement_read: Some(1), base_read: Some(1000), perf_read: Some(30), ..Default::default() };
+        w.add_rs_before_read(20_000);
+        w.reconcile();
+        assert_eq!((w.base_read, w.rs_after), (Some(1000), Some(21_030)));
+        // The table's row for the placement is the first word.
+        let mut t = Ranked { table: tb(&[1000, 700, 200, -100, -500, -500, -800, -800]), placement_read: Some(6), base_read: Some(500), perf_read: Some(0), base_loss: Some(false), ..Default::default() };
+        t.add_rs_before_read(20_000);
+        t.reconcile();
+        assert_eq!(t.base_read, Some(-500));
+    }
+
+    #[test]
+    fn a_positive_fifth_or_sixth_with_no_other_evidence_stays_positive() {
+        for p in [5, 6] {
+            let mut r = Ranked { placement_read: Some(p), base_read: Some(300), perf_read: Some(0), ..Default::default() };
+            r.add_rs_before_read(20_000);
+            r.reconcile();
+            assert_eq!((r.base, r.rs_after), (Some(300), Some(20_300)));
+            assert!(r.note.as_deref().is_some_and(|n| n.contains("unconfirmed")));
+        }
+    }
+
+    #[test]
+    fn a_loss_coloured_figure_is_restored_and_a_gain_coloured_one_is_kept() {
+        let mk = |loss| {
+            let mut r = Ranked { placement_read: Some(6), base_read: Some(995), perf_read: Some(0), base_loss: Some(loss), ..Default::default() };
+            r.add_rs_before_read(34_909);
+            r.reconcile();
+            r
+        };
+        let r = mk(true);
+        assert_eq!((r.base, r.rs_after), (Some(-995), Some(33_914)));
+        let g = mk(false);
+        assert_eq!((g.base, g.rs_after), (Some(995), Some(35_904)));
+        assert!(g.note.is_none());
+    }
+
+    #[test]
+    fn a_panel_read_one_off_the_sum_yields_to_the_sum() {
+        // The count-up overshoots by 1 (2026-12-11 footage audit).
+        let run = |start: i32, base: i32, perf: i32, panel: i32| {
+            let mut r = Ranked { placement_read: Some(5), base_read: Some(base), base_loss: Some(base < 0), perf_read: Some(perf), rs_after_read: Some(panel), table: vec![Some(base); 8], ..Default::default() };
+            r.add_rs_before_read(start);
+            r.reconcile();
+            (r.total, r.rs_after)
+        };
+        assert_eq!(run(34_894, -541, 19, 34_373), (Some(-522), Some(34_372)));
+        assert_eq!(run(34_372, -435, 19, 33_957), (Some(-416), Some(33_956)));
+        assert_eq!(run(34_257, -738, 44, 33_564), (Some(-694), Some(33_563)));
+    }
+
+    #[test]
+    fn a_static_end_outranks_a_misleading_colour() {
+        // 5th, 2026-12-11: -435 read as +435 and drawn "gain" (the red wash
+        // behind it was sampled); 34,372 -> 33,957 (results) and 33,956 (next
+        // lobby) only fit a loss.
+        let mut r = Ranked { placement_read: Some(5), base_read: Some(435), base_loss: Some(false), perf_read: Some(19), rs_after_read: Some(33_957), rs_after_next: Some(33_956), ..Default::default() };
+        r.add_rs_before_read(34_372);
+        r.reconcile();
+        assert_eq!((r.base, r.perf_bonus, r.total, r.rs_after), (Some(-435), Some(19), Some(-416), Some(33_956)));
+        assert_eq!(r.base_read, Some(-435));
+        assert!(r.check != Some(RsCheck::Conflict));
+        assert!(r.note.as_deref().is_some_and(|n| n.contains("it was -435")), "{:?}", r.note);
+        // The game before (22:04, also 5th): -541, same wash sampled as a gain.
+        let mut p = Ranked { placement_read: Some(5), base_read: Some(541), base_loss: Some(false), perf_read: Some(19), rs_after_next: Some(34_372), ..Default::default() };
+        p.add_rs_before_read(34_894);
+        p.reconcile();
+        assert_eq!((p.base, p.total, p.rs_after), (Some(-541), Some(-522), Some(34_372)));
+        // With no static end, the colour still decides.
+        let mut c = Ranked { placement_read: Some(5), base_read: Some(435), base_loss: Some(true), perf_read: Some(19), ..Default::default() };
+        c.add_rs_before_read(34_372);
+        c.reconcile();
+        assert_eq!(c.base, Some(-435));
+    }
+
+    #[test]
+    fn the_next_games_start_settles_a_lost_minus() {
+        // 6th, read +995; the next game began on 33,914 = 34,909 - 995.
+        let mut r = Ranked { placement_read: Some(6), base_read: Some(995), perf_read: Some(0), rs_after_next: Some(33_914), ..Default::default() };
+        r.add_rs_before_read(34_909);
+        r.reconcile();
+        assert_eq!((r.base, r.rs_after), (Some(-995), Some(33_914)));
+        // A genuine +300 at 5th: the next start is 20,300, so the sign stays.
+        let mut g = Ranked { placement_read: Some(5), base_read: Some(300), perf_read: Some(0), rs_after_next: Some(20_300), ..Default::default() };
+        g.add_rs_before_read(20_000);
+        g.reconcile();
+        assert_eq!((g.base, g.rs_after), (Some(300), Some(20_300)));
+        assert!(g.note.is_none());
     }
 
     #[test]

@@ -9,6 +9,9 @@
 //! usage: gpu-stress [--load 0-100] [--seconds N] [--csv out.csv]
 //!                   [--width W --height H] [--warmup S] [--cap FPS]
 
+// Windows-only tool: everything below is its Windows implementation.
+#[cfg(windows)]
+mod tool {
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -88,7 +91,7 @@ fn pct(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() as f64 - 1.0) * p).round() as usize]
 }
 
-fn main() -> Result<()> {
+pub fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let load: f32 = arg(&args, "--load", 60.0f32).clamp(0.0, 100.0);
     let seconds: f64 = arg(&args, "--seconds", 60.0);
@@ -220,4 +223,16 @@ fn main() -> Result<()> {
         let _ = Duration::ZERO;
     }
     Ok(())
+}
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    tool::main()
+}
+
+#[cfg(not(windows))]
+fn main() -> std::process::ExitCode {
+    eprintln!("gpu-stress is a Windows-only diagnostic tool.");
+    std::process::ExitCode::FAILURE
 }

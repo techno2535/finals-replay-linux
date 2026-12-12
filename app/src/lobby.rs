@@ -1383,7 +1383,7 @@ pub fn rebuild(m: &mut Match, player_name: &str) {
             name = m
                 .kills
                 .iter()
-                .filter(|k| !k.revive && !k.team_wipe && !k.duplicate && (k.t_ms - e.t_ms).abs() <= 7_000)
+                .filter(|k| !k.revive && !k.team_wipe && !k.duplicate && !k.self_kill && (k.t_ms - e.t_ms).abs() <= 7_000) // port: a self-kill row is never your elim
                 .filter(|k| {
                     let me_killer = k.killer.as_deref().map(|n| name_similarity(n, player_name) >= 0.78).unwrap_or(false);
                     let me_victim = k.victim.as_deref().map(|n| name_similarity(n, player_name) >= 0.78).unwrap_or(false);
@@ -2226,6 +2226,19 @@ mod tests {
         rebuild(&mut m, "El-Cascadero");
         assert_eq!(m.events[0].detail.as_deref(), Some("Lucky_7"));
         assert_eq!(m.events[0].team.as_deref(), Some("orange"));
+    }
+
+    /// Your own elimination (a killer-less row naming you) is a death, never
+    /// your elim: a nameless elim popup beside it doesn't take it.
+    #[test]
+    fn a_self_kill_row_is_not_your_elim() {
+        let mut m = base();
+        m.roster_reads.push(scoreboard_read(1_000));
+        m.events.push(Event { id: 1, t_ms: 50_000, kind: EventKind::Elim, detail: None, raw_detail: None, team: None, source: Source::Popup, confidence: 0.7, status: EventStatus::Unverified, range_start_ms: None, user_locked: false, user_who: None });
+        m.kills.push(KillRec { t_ms: 51_000, killer_raw: String::new(), victim_raw: "El-Cascadero".into(), victim_rgb: Some(BLUE), ..Default::default() });
+        rebuild(&mut m, "El-Cascadero");
+        assert!(m.kills[0].self_kill, "{:?}", m.kills[0]);
+        assert_ne!(m.events[0].detail.as_deref(), Some("El-Cascadero"));
     }
 
     /// Galaxy ranked, 2026-12-02: purple's label never read on the board

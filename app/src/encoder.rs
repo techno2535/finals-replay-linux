@@ -4,35 +4,54 @@
 //! them to the target size on the GPU (the windows-capture crate's encoder only
 //! crops, hence this module). Audio arrives as interleaved 16-bit PCM.
 
+#[cfg(windows)]
 use std::path::Path;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::mpsc;
+#[cfg(windows)]
 use std::thread::JoinHandle;
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 use anyhow::{Context, Result, anyhow};
+#[cfg(windows)]
 use parking_lot::Mutex;
+#[cfg(windows)]
 use windows::Foundation::{TimeSpan, TypedEventHandler};
+#[cfg(windows)]
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
+#[cfg(windows)]
 use windows::Media::Core::{
     AudioStreamDescriptor, IMediaStreamDescriptor, MediaStreamSample, MediaStreamSource,
     MediaStreamSourceSampleRequestedEventArgs, MediaStreamSourceStartingEventArgs, VideoStreamDescriptor,
 };
+#[cfg(windows)]
 use windows::Media::MediaProperties::{
     AudioEncodingProperties, ContainerEncodingProperties, MediaEncodingProfile, MediaEncodingSubtypes,
     VideoEncodingProperties,
 };
+#[cfg(windows)]
 use windows::Media::Transcoding::MediaTranscoder;
+#[cfg(windows)]
 use windows::Security::Cryptography::CryptographicBuffer;
+#[cfg(windows)]
 use windows::Storage::{FileAccessMode, StorageFile};
+#[cfg(windows)]
 use windows::System::Threading::{ThreadPool, WorkItemHandler, WorkItemOptions, WorkItemPriority};
+#[cfg(windows)]
 use windows::core::{HSTRING, Interface};
 
 pub const AUDIO_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 2;
 pub const AUDIO_BLOCK: u32 = AUDIO_CHANNELS * 2;
 
+#[cfg(windows)]
 pub struct SendSurface(pub IDirect3DSurface);
+#[cfg(windows)]
 unsafe impl Send for SendSurface {}
 
 /// Ring-slot state shared with capture: 0 = free, > 0 = queued at that QPC
@@ -50,7 +69,9 @@ pub const SLOT_STALE_100NS: i64 = 50_000_000;
 pub fn slot_free(v: i64, now: i64) -> bool {
     v == 0 || (v < 0 && now + v > SLOT_HANDOVER_GRACE_100NS) || (v > 0 && now - v > SLOT_STALE_100NS)
 }
+#[cfg(windows)]
 type VideoItem = Option<(SendSurface, TimeSpan, SlotFlag)>;
+#[cfg(windows)]
 type AudioItem = Option<(Vec<u8>, TimeSpan)>;
 
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +85,7 @@ pub struct EncoderConfig {
     pub audio: bool,
 }
 
+#[cfg(windows)]
 pub struct ChunkEncoder {
     frame_tx: mpsc::Sender<VideoItem>,
     audio_tx: mpsc::Sender<AudioItem>,
@@ -76,9 +98,12 @@ pub struct ChunkEncoder {
     pub frames_sent: u64,
 }
 
+#[cfg(windows)]
 struct SendMss(#[allow(dead_code)] MediaStreamSource);
+#[cfg(windows)]
 unsafe impl Send for SendMss {}
 
+#[cfg(windows)]
 impl ChunkEncoder {
     pub fn new(path: &Path, cfg: EncoderConfig) -> Result<Self> {
         let profile = MediaEncodingProfile::new()?;
@@ -281,6 +306,7 @@ impl ChunkEncoder {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ChunkEncoder {
     fn drop(&mut self) {
         let _ = self.frame_tx.send(None);

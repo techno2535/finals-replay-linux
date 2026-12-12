@@ -38,6 +38,8 @@ pub struct SessionSummary {
     pub matches: usize,
     pub totals: Stats,
     pub footage_deleted: bool,
+    #[serde(default)]
+    pub footage_deleted_by_user: bool,
     pub footage_bytes: u64,
     #[serde(default)]
     pub ranked: Option<crate::ranked::Ranked>,
@@ -162,6 +164,7 @@ impl Store {
                     matches: s.matches.len(),
                     totals: s.totals,
                     footage_deleted: s.footage_deleted,
+                    footage_deleted_by_user: s.footage_deleted_by_user,
                     footage_bytes,
                     ranked: s.ranked,
                 }
@@ -331,6 +334,28 @@ impl Store {
         Ok(())
     }
 
+    /// Delete one game's footage but keep its report, stats and ranked
+    /// history: the same state the storage limit leaves (`footage_deleted`,
+    /// no chunks). Chunks another report still uses stay on disk, and so do
+    /// those overlapping `protect` (the live game's window: its chunk list
+    /// may not hold the one at the boundary yet).
+    pub fn delete_footage(&self, id: &str, protect: Option<(i64, i64)>) -> Result<()> {
+        let mut s = self.load_session(id)?;
+        let shared: std::collections::HashSet<String> = self.list_sessions().iter().filter(|o| o.id != s.id).flat_map(|o| o.chunks.iter().map(|c| c.file.clone())).collect();
+        let live = |c: &ChunkRef| protect.is_some_and(|(a, b)| c.end_ms >= a && c.start_ms <= b);
+        let mine: Vec<String> = s.chunks.iter().filter(|c| !shared.contains(&c.file) && !live(c)).map(|c| c.file.clone()).collect();
+        for f in &mine {
+            let _ = fs::remove_file(self.chunk_path(f));
+        }
+        let mut index = self.load_chunks();
+        index.retain(|c| !mine.contains(&c.file));
+        self.save_chunks(&index)?;
+        s.chunks.clear();
+        s.footage_deleted = true;
+        s.footage_deleted_by_user = true;
+        self.save_session(&s)
+    }
+
     /// Delete chunks not referenced by any session, that ended before
     /// `now - keep_ms` and don't overlap `protect` (the live session window).
     pub fn prune_unreferenced(&self, now: i64, protect: Option<(i64, i64)>, keep_ms: i64) -> Result<usize> {
@@ -448,6 +473,42 @@ mod tests {
         let s2 = st.load_session(&s.id).unwrap();
         assert!(s2.footage_deleted);
         assert!(st.load_chunks().is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn footage_only_delete_keeps_report_and_shared_chunks() {
+        let d = tmpdir("b");
+        let st = Store::new(&d).unwrap();
+        for (i, (a, b)) in [(0, 120_000), (120_000, 240_000), (240_000, 360_000)].iter().enumerate() {
+            let f = format!("c{i}.mp4");
+            fs::write(st.chunk_path(&f), vec![0u8; 1000]).unwrap();
+            st.add_chunk(ChunkRef { file: f, start_ms: *a, end_ms: *b }).unwrap();
+        }
+        // Two games back to back share c1; c0 is only the first's, c2 only the second's.
+        let mut one = Session::new(10_000, "one");
+        one.chunks = st.load_chunks()[0..2].to_vec();
+        let mut two = Session::new(130_000, "two");
+        two.chunks = st.load_chunks()[1..3].to_vec();
+        st.save_session(&one).unwrap();
+        st.save_session(&two).unwrap();
+
+        st.delete_footage(&one.id, None).unwrap();
+        let kept = st.load_session(&one.id).unwrap();
+        assert!(kept.footage_deleted && kept.chunks.is_empty());
+        assert!(!st.chunk_path("c0.mp4").exists());
+        assert!(st.chunk_path("c1.mp4").exists());
+        assert!(st.chunk_path("c2.mp4").exists());
+        let files: Vec<String> = st.load_chunks().into_iter().map(|c| c.file).collect();
+        assert_eq!(files, vec!["c1.mp4", "c2.mp4"]);
+        let other = st.load_session(&two.id).unwrap();
+        assert!(!other.footage_deleted && other.chunks.len() == 2);
+        // Once the second goes too, the shared chunk is no longer anyone's.
+        // c2 overlaps the live game's window: kept for the normal prune.
+        st.delete_footage(&two.id, Some((300_000, i64::MAX / 2))).unwrap();
+        assert!(!st.chunk_path("c1.mp4").exists() && st.chunk_path("c2.mp4").exists());
+        assert!(st.load_session(&two.id).unwrap().footage_deleted_by_user);
+        assert_eq!(st.load_chunks().len(), 1);
         let _ = fs::remove_dir_all(&d);
     }
 }

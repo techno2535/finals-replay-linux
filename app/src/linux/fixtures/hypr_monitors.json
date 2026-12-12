@@ -1,0 +1,212 @@
+[
+ {
+  "id": 1,
+  "name": "DP-3",
+  "description": "Monitor",
+  "make": "",
+  "model": "",
+  "serial": "",
+  "width": 3440,
+  "height": 1440,
+  "physicalWidth": 800,
+  "physicalHeight": 330,
+  "refreshRate": 180.0,
+  "x": 2560,
+  "y": 0,
+  "activeWorkspace": {
+   "address": "11",
+   "id": 11,
+   "type": "normal",
+   "name": "11"
+  },
+  "specialWorkspace": {
+   "address": "",
+   "type": "",
+   "name": ""
+  },
+  "reserved": [
+   0,
+   26,
+   0,
+   0
+  ],
+  "scale": 1,
+  "transform": 0,
+  "focused": true,
+  "dpmsStatus": true,
+  "vrr": false,
+  "solitary": "0",
+  "solitaryBlockedBy": [
+   "WINDOWED",
+   "CANDIDATE"
+  ],
+  "activelyTearing": false,
+  "tearingBlockedBy": [
+   "NOT_TORN",
+   "USER",
+   "CANDIDATE",
+   "HW_CURSOR"
+  ],
+  "directScanoutTo": "0",
+  "directScanoutBlockedBy": [
+   "USER",
+   "CANDIDATE"
+  ],
+  "disabled": false,
+  "currentFormat": "XRGB8888",
+  "mirrorOf": "none",
+  "colorManagementPreset": "srgb",
+  "sdrBrightness": 1,
+  "sdrSaturation": 1,
+  "sdrMinLuminance": 0.2,
+  "sdrMaxLuminance": 80,
+  "hardwareCursorsInUse": true,
+  "hardwareDetails": {
+   "backend": "drm",
+   "hdr": true,
+   "chroma": true,
+   "bt2020": true,
+   "vrrCapable": true
+  }
+ },
+ {
+  "id": 2,
+  "name": "HDMI-A-1",
+  "description": "Monitor",
+  "make": "",
+  "model": "",
+  "serial": "",
+  "width": 1920,
+  "height": 1080,
+  "physicalWidth": 600,
+  "physicalHeight": 340,
+  "refreshRate": 60.0,
+  "x": 6000,
+  "y": -192,
+  "activeWorkspace": {
+   "address": "24",
+   "id": 24,
+   "type": "normal",
+   "name": "24"
+  },
+  "specialWorkspace": {
+   "address": "",
+   "type": "",
+   "name": ""
+  },
+  "reserved": [
+   0,
+   26,
+   0,
+   0
+  ],
+  "scale": 1,
+  "transform": 3,
+  "focused": false,
+  "dpmsStatus": true,
+  "vrr": false,
+  "solitary": "0",
+  "solitaryBlockedBy": [
+   "WINDOWED",
+   "CANDIDATE"
+  ],
+  "activelyTearing": false,
+  "tearingBlockedBy": [
+   "NOT_TORN",
+   "USER",
+   "CANDIDATE",
+   "HW_CURSOR"
+  ],
+  "directScanoutTo": "0",
+  "directScanoutBlockedBy": [
+   "USER",
+   "CANDIDATE"
+  ],
+  "disabled": false,
+  "currentFormat": "XRGB8888",
+  "mirrorOf": "none",
+  "colorManagementPreset": "srgb",
+  "sdrBrightness": 1,
+  "sdrSaturation": 1,
+  "sdrMinLuminance": 0.2,
+  "sdrMaxLuminance": 80,
+  "hardwareCursorsInUse": true,
+  "hardwareDetails": {
+   "backend": "drm",
+   "hdr": false,
+   "chroma": true,
+   "bt2020": false,
+   "vrrCapable": false
+  }
+ },
+ {
+  "id": 0,
+  "name": "DP-2",
+  "description": "Monitor",
+  "make": "",
+  "model": "",
+  "serial": "",
+  "width": 2560,
+  "height": 1440,
+  "physicalWidth": 600,
+  "physicalHeight": 340,
+  "refreshRate": 144.0,
+  "x": 2984,
+  "y": -1440,
+  "activeWorkspace": {
+   "address": "2",
+   "id": 2,
+   "type": "normal",
+   "name": "2"
+  },
+  "specialWorkspace": {
+   "address": "",
+   "type": "",
+   "name": ""
+  },
+  "reserved": [
+   0,
+   26,
+   0,
+   0
+  ],
+  "scale": 1,
+  "transform": 2,
+  "focused": false,
+  "dpmsStatus": true,
+  "vrr": false,
+  "solitary": "0",
+  "solitaryBlockedBy": [
+   "WINDOWED",
+   "CANDIDATE"
+  ],
+  "activelyTearing": false,
+  "tearingBlockedBy": [
+   "NOT_TORN",
+   "USER",
+   "CANDIDATE",
+   "HW_CURSOR"
+  ],
+  "directScanoutTo": "0",
+  "directScanoutBlockedBy": [
+   "USER",
+   "CANDIDATE"
+  ],
+  "disabled": false,
+  "currentFormat": "XRGB8888",
+  "mirrorOf": "none",
+  "colorManagementPreset": "srgb",
+  "sdrBrightness": 1,
+  "sdrSaturation": 1,
+  "sdrMinLuminance": 0.2,
+  "sdrMaxLuminance": 80,
+  "hardwareCursorsInUse": true,
+  "hardwareDetails": {
+   "backend": "drm",
+   "hdr": true,
+   "chroma": true,
+   "bt2020": true,
+   "vrrCapable": false
+  }
+ }
+]

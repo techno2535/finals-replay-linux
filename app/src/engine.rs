@@ -9,15 +9,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use parking_lot::Mutex;
 use serde::Serialize;
-use windows_capture::capture::{CaptureControl, GraphicsCaptureApiHandler};
-use windows_capture::settings::{
-    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, MinimumUpdateIntervalSettings,
-    SecondaryWindowSettings, Settings as CapSettings,
-};
-use windows_capture::window::Window;
 
 use crate::audio::{self, AudioPacket};
-use crate::capture::{Capture, CaptureEvent, OcrFrame, RecordConfig, Shared};
+use crate::capture::{CaptureEvent, CaptureHandle, OcrFrame, RecordConfig, Shared};
 use crate::clock;
 use crate::detector::Detector;
 use crate::diagnostics::{self, Diagnostics};
@@ -45,6 +39,10 @@ pub struct LiveSession {
     pub matches: Vec<LiveMatch>,
     pub totals: Stats,
     pub recent: Vec<(i64, String, Option<String>)>,
+    /// Your team's seed in the tournament, once read.
+    pub seed: Option<u32>,
+    /// Every team's seed and RS read so far.
+    pub team_seeds: Vec<crate::seeds::TeamSeed>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,6 +78,11 @@ pub enum Command {
     SettingsChanged(Settings),
     FinishSession,
     Bookmark,
+    /// Save the last seconds as a clip (`finals-replay --clip`), pressed at
+    /// `press_ms`. The answer says whether the app took it: only while a match
+    /// is being recorded.
+    #[cfg(target_os = "linux")]
+    Clip { press_ms: i64, reply: Sender<Result<(), String>> },
     /// Measure what each part of the app costs the game (~11 minutes).
     OverheadTest,
     Shutdown,
@@ -93,6 +96,8 @@ pub enum EngineEvent {
     GameDetected,
     /// THE FINALS has exited (its last game is already finalised).
     GameClosed,
+    /// The list of clips changed (one was saved).
+    ClipsChanged,
 }
 
 #[derive(Clone)]
@@ -102,7 +107,7 @@ pub struct EngineHandle {
 }
 
 struct CaptureRun {
-    control: Option<CaptureControl<Capture, anyhow::Error>>,
+    control: Option<CaptureHandle>,
     audio_stop: Arc<AtomicBool>,
     audio_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -168,6 +173,10 @@ struct Engine {
     last_status: Instant,
     profile_warning: Option<String>,
     frames_total: Arc<AtomicU64>,
+    /// Final-tab team seed reads made after the report was saved, and when
+    /// they were last put on it.
+    late_seeds: Vec<crate::seeds::SeedRead>,
+    late_seeds_at: i64,
     /// Reports waiting for post-match work, done one at a time while no game
     /// is in progress.
     post_queue: VecDeque<String>,
@@ -177,6 +186,17 @@ struct Engine {
     post_tx: Sender<(String, PostOutcome)>,
     last_post_check: Instant,
     post_attempts: std::collections::HashMap<String, u32>,
+    /// Chunks started so far (a clip can reach the one still being written),
+    /// and where a clip's thread reports back.
+    #[cfg(target_os = "linux")]
+    clips: ClipState,
+}
+
+#[cfg(target_os = "linux")]
+struct ClipState {
+    started: crate::clips::Started,
+    tx: Sender<crate::clips::Done>,
+    rx: Receiver<crate::clips::Done>,
 }
 
 enum PostOutcome {
@@ -252,6 +272,8 @@ impl Engine {
             last_status: Instant::now() - Duration::from_secs(10),
             profile_warning,
             frames_total: Arc::new(AtomicU64::new(0)),
+            late_seeds: Vec::new(),
+            late_seeds_at: i64::MIN / 2,
             post_queue: VecDeque::new(),
             post_busy: Arc::new(AtomicBool::new(false)),
             post_stop: Arc::new(AtomicBool::new(false)),
@@ -259,12 +281,24 @@ impl Engine {
             post_tx,
             last_post_check: Instant::now(),
             post_attempts: Default::default(),
+            #[cfg(target_os = "linux")]
+            clips: {
+                let (tx, rx) = unbounded();
+                ClipState { started: Default::default(), tx, rx }
+            },
         };
-        // Older reports that never had it (newest first).
-        let mut pending: Vec<_> = e.store.list_sessions().into_iter().filter(crate::postmatch::pending).map(|s| (s.started_ms, s.id)).collect();
+        #[cfg(target_os = "linux")]
+        crate::clips::remove_partials(&e.store.root);
+        // Older reports that never had it, or whose map still has no art
+        // (newest first).
+        let mut pending: Vec<_> = e.store.list_sessions().into_iter().filter(|s| crate::postmatch::wants_work(&e.store, s)).map(|s| (s.started_ms, s.id)).collect();
         pending.sort();
         e.post_queue.extend(pending.into_iter().rev().map(|(_, id)| id));
         e.recover_interrupted_sessions();
+        #[cfg(target_os = "linux")]
+        for m in crate::gst::missing_elements() {
+            e.err(m);
+        }
         // Rebuild reports saved by older logic, fold results-screen echoes.
         for id in e.store.upgrade_sessions() {
             log::info!("report {id} rebuilt with the current logic");
@@ -315,6 +349,10 @@ impl Engine {
                     Command::SettingsChanged(s) => self.apply_settings(s),
                     Command::FinishSession => self.finalize(FinalizeReason::UserRequested),
                     Command::Bookmark => self.bookmark(),
+                    #[cfg(target_os = "linux")]
+                    Command::Clip { press_ms, reply } => {
+                        let _ = reply.send(self.start_clip(press_ms));
+                    }
                     Command::OverheadTest => {
                         // Starts once the game is being captured.
                         self.overhead_pending = true;
@@ -340,6 +378,8 @@ impl Engine {
             }
 
             self.drain_capture_events();
+            #[cfg(target_os = "linux")]
+            self.drain_clips();
             self.drain_observations();
 
             let now = clock::now_ms();
@@ -457,20 +497,9 @@ impl Engine {
         }
     }
 
-    fn start_capture(&mut self, hwnd: windows::Win32::Foundation::HWND) -> anyhow::Result<CaptureRun> {
+    fn start_capture(&mut self, hwnd: game::WindowId) -> anyhow::Result<CaptureRun> {
         let fps = self.shared.config.lock().preset.fps.max(1);
-        let interval = Duration::from_micros((1_000_000 / fps as u64) * 9 / 10);
-        let cs = CapSettings::new(
-            Window::from_raw_hwnd(hwnd.0),
-            CursorCaptureSettings::WithoutCursor,
-            DrawBorderSettings::WithoutBorder,
-            SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Custom(interval),
-            DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            self.shared.clone(),
-        );
-        let control = Capture::start_free_threaded(cs).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let control = crate::capture::start(self.shared.clone(), hwnd, fps)?;
         let audio_stop = Arc::new(AtomicBool::new(false));
         let audio_thread = Some(audio::spawn(self.audio_tx.clone(), audio_stop.clone(), self.mic.clone()));
         log::info!("capture started");
@@ -480,6 +509,9 @@ impl Engine {
     fn drain_capture_events(&mut self) {
         while let Ok(ev) = self.cap_events.try_recv() {
             match ev {
+                #[cfg(target_os = "linux")]
+                CaptureEvent::ChunkStarted { file, start_ms } => self.clips.started.push(file, start_ms),
+                #[cfg(not(target_os = "linux"))]
                 CaptureEvent::ChunkStarted { .. } => {}
                 CaptureEvent::ChunkFinished(c) => {
                     if let Err(e) = self.store.add_chunk(c) {
@@ -557,13 +589,29 @@ impl Engine {
                 log::info!("ranked: healed RS for {id}");
             }
         }
+        // The final result tab opened after the report was saved: its team
+        // seeds belong to that game. The (own-team only) bracket and lobby
+        // labels carry on to the next game.
+        if let Signal::TeamSeeds { t, reads } = &s {
+            if self.manager.session.is_none() && reads.iter().any(|r| !r.solo && r.rs.is_some()) {
+                if self.late_seeds.len() < 2_000 {
+                    self.late_seeds.extend(reads.iter().cloned());
+                }
+                if t - self.late_seeds_at >= LATE_SEEDS_EVERY_MS {
+                    self.late_seeds_at = *t;
+                    self.apply_late_seeds(*t);
+                }
+                return;
+            }
+        }
         // Post-match screens opened after the report was saved: they still
         // belong to that game while no other has started.
-        if matches!(s, Signal::FinalStats { .. } | Signal::FinalBoard { .. } | Signal::RsUpdate { .. }) && self.manager.session.is_none() {
+        if matches!(s, Signal::FinalStats { .. } | Signal::FinalBoard { .. } | Signal::RsUpdate { .. } | Signal::TeamCards { .. }) && self.manager.session.is_none() {
             if let Some(mut last) = self.store.list_sessions().into_iter().max_by_key(|x| x.started_ms) {
                 let recent = last.ended_ms.is_some_and(|e| s.t() >= e && s.t() - e < LATE_FINAL_MS);
                 let applied = match s {
                     Signal::RsUpdate { .. } => crate::session::apply_rs_update(&mut last, &s),
+                    Signal::TeamCards { cards, .. } => crate::team::apply(&mut last, &cards),
                     _ => crate::session::apply_final(&mut last, &s),
                 };
                 if recent && applied && self.store.save_session(&last).is_ok() {
@@ -576,6 +624,18 @@ impl Engine {
         let actions = self.manager.on_signal(&s);
         for a in actions {
             self.handle_action(a);
+        }
+    }
+
+    /// Put the buffered final-tab seed reads on the last report, if it ended
+    /// recently. Loads the reports, so it isn't done on every frame.
+    fn apply_late_seeds(&mut self, t: i64) {
+        let reads = std::mem::take(&mut self.late_seeds);
+        let Some(mut last) = self.store.list_sessions().into_iter().max_by_key(|x| x.started_ms) else { return };
+        let recent = last.ended_ms.is_some_and(|e| t >= e && t - e < LATE_FINAL_MS);
+        if recent && crate::session::apply_seeds(&mut last, &reads) && self.store.save_session(&last).is_ok() {
+            log::info!("team seeds added to {}", last.id);
+            (self.on_event)(EngineEvent::SessionSaved(last.id.clone()));
         }
     }
 
@@ -593,6 +653,75 @@ impl Engine {
                 self.autosave();
             }
             Action::FinalizeRequested(r) => self.finalize(r),
+        }
+    }
+
+    /// A key press asked for a clip: accepted while a match is being recorded.
+    /// The cut waits for the footage and copies it, so it runs on its own
+    /// thread; `drain_clips` files the result.
+    #[cfg(target_os = "linux")]
+    fn start_clip(&mut self, press_ms: i64) -> Result<(), String> {
+        self.drain_capture_events();
+        if !self.game_running || !self.shared.recording.load(Ordering::Relaxed) {
+            return Err("not recording".into());
+        }
+        if !matches!(self.manager.phase, Phase::InMatch | Phase::PostMatch) {
+            return Err("not in a match".into());
+        }
+        let Some(s) = self.manager.session.as_ref() else { return Err("no game in progress".into()) };
+        let seconds = self.settings.clip_seconds.clamp(crate::settings::CLIP_SECONDS_RANGE.0, crate::settings::CLIP_SECONDS_RANGE.1);
+        let sources = self.clips.started.sources(&self.store.chunks_dir(), press_ms - seconds as i64 * 1000);
+        if sources.is_empty() {
+            return Err("no footage yet".into());
+        }
+        let m = s.matches.iter().rev().find(|m| m.started_ms <= press_ms).or(s.matches.first());
+        let job = crate::clips::Job {
+            root: self.store.root.clone(),
+            sources,
+            press_ms,
+            seconds,
+            session_id: s.id.clone(),
+            mode: s.mode.clone(),
+            map: m.and_then(|m| m.map.clone()).or_else(|| s.map.clone()),
+            round: m.filter(|_| s.matches.len() > 1).map(|m| m.label.clone()),
+        };
+        let tx = self.clips.tx.clone();
+        std::thread::Builder::new()
+            .name("clip".into())
+            .spawn(move || {
+                let _ = tx.send(crate::clips::run(job));
+            })
+            .map(|_| ())
+            .map_err(|e| format!("can't start the clip: {e}"))
+    }
+
+    /// Clips finished since the last look: each goes on its game's report.
+    #[cfg(target_os = "linux")]
+    fn drain_clips(&mut self) {
+        while let Ok(done) = self.clips.rx.try_recv() {
+            let clip = match done.clip {
+                Ok(c) => c,
+                Err(e) => {
+                    self.err(format!("Clip not saved: {e}"));
+                    continue;
+                }
+            };
+            let added = match self.manager.session.as_mut().filter(|s| s.id == done.session_id) {
+                // The game is still going: the event joins the live report.
+                Some(s) => crate::clips::add_event(s, &clip),
+                // It has been saved meanwhile (or deleted: then there is nothing to add to).
+                None => match self.store.load_session(&done.session_id) {
+                    Ok(mut s) => crate::clips::add_event(&mut s, &clip) && self.store.save_session(&s).is_ok(),
+                    Err(_) => false,
+                },
+            };
+            if !added {
+                log::info!("clip {} isn't on a report (the game is gone)", clip.id);
+            }
+            (self.on_event)(EngineEvent::ClipsChanged);
+            if self.manager.session.is_none() {
+                (self.on_event)(EngineEvent::SessionUpdated(done.session_id));
+            }
         }
     }
 
@@ -703,10 +832,7 @@ impl Engine {
         let (busy, stop, tx) = (self.post_busy.clone(), self.post_stop.clone(), self.post_tx.clone());
         busy.store(true, Ordering::Relaxed);
         let _ = std::thread::Builder::new().name("post-match".into()).spawn(move || {
-            unsafe {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-            }
+            crate::platform::lower_thread_priority(crate::platform::ThreadPriority::Lowest);
             let out = match Store::new(&root).map_err(anyhow::Error::from).and_then(|st| {
                 let s = st.load_session(&id)?;
                 let ready = crate::postmatch::pending(&s);
@@ -843,7 +969,7 @@ impl Engine {
                 .matches
                 .iter()
                 .flat_map(|m| m.events.iter())
-                .filter(|e| matches!(e.kind, EventKind::Elim | EventKind::Death | EventKind::Bookmark))
+                .filter(|e| matches!(e.kind, EventKind::Elim | EventKind::Death | EventKind::Bookmark | EventKind::Clip))
                 .map(|e| (e.t_ms, format!("{:?}", e.kind).to_lowercase(), e.detail.clone()))
                 .collect();
             recent.sort_by_key(|r| std::cmp::Reverse(r.0));
@@ -856,6 +982,8 @@ impl Engine {
                 matches: c.matches.iter().map(|m| LiveMatch { label: m.label.clone(), stats: m.stats.clone(), ended: m.ended_ms.is_some() }).collect(),
                 totals: c.totals.clone(),
                 recent,
+                seed: c.ranked.as_ref().and_then(|r| r.seed),
+                team_seeds: c.ranked.as_ref().map(|r| r.team_seeds.clone()).unwrap_or_default(),
             }
         });
         let frames = self.shared.frames_encoded.load(Ordering::Relaxed);
@@ -905,9 +1033,7 @@ fn spawn_ocr_thread(
     std::thread::Builder::new()
         .name("ocr".into())
         .spawn(move || {
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-            }
+            crate::platform::init_thread_com();
             let ocr = match Ocr::new() {
                 Ok(o) => o,
                 Err(e) => {
@@ -917,13 +1043,11 @@ fn spawn_ocr_thread(
                 }
             };
             // Lower priority than the game.
-            unsafe {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
+            crate::platform::lower_thread_priority(crate::platform::ThreadPriority::BelowNormal);
             let mut last_run: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
             let anchors: Vec<String> = profile.def.rules.scoreboard_anchors.iter().map(|a| a.to_uppercase()).collect();
             let regions = crate::ocr::region_order(&profile);
+            let mut gate = crate::ocr::DeathGate::new();
             while let Ok(f) = rx.recv() {
                 let t = f.t_ms;
                 if f.perf {
@@ -948,6 +1072,9 @@ fn spawn_ocr_thread(
                     if t - last < every - 60 {
                         continue;
                     }
+                    if !gate.allows(name, t) {
+                        continue;
+                    }
                     last_run.insert(name.clone(), t);
                     let started = Instant::now();
                     let _ = &anchors;
@@ -955,6 +1082,7 @@ fn spawn_ocr_thread(
                     match res {
                         Ok(lines) => {
                             let ms = started.elapsed().as_secs_f32() * 1000.0;
+                            gate.note(&profile, name, t, &lines);
                             let _ = tx.send((Observation { t_ms: t, region: name.clone(), lines }, ms));
                         }
                         Err(e) => log::warn!("ocr {name}: {e:#}"),
@@ -976,3 +1104,5 @@ fn spawn_ocr_thread(
 
 /// How long after a game its post-match screens can still be opened.
 const LATE_FINAL_MS: i64 = 20 * 60_000;
+/// How often final-tab team seeds are put on a saved report.
+const LATE_SEEDS_EVERY_MS: i64 = 5_000;

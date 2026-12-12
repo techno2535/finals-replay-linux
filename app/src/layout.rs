@@ -136,7 +136,7 @@ impl Geometry {
 // ---- the game's settings ----
 
 fn discovery_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Discovery").join("Saved"))
+    crate::platform::game_local_data_dir().map(|p| p.join("Discovery").join("Saved"))
 }
 
 /// Option values from the game's save: `<key>\0` then `<value>\0`, each as a
@@ -275,6 +275,45 @@ mod tests {
         // Chat pinned bottom-left.
         let c = g.rect([0.0, 0.9, 0.2, 0.1], Some([0.0, 1.0]));
         assert!(close(c, [0.0, 0.91, 0.2, 0.09]));
+    }
+
+    /// The death card hugs the right screen edge and the respawn bar the
+    /// bottom one (HUD layer), where the menu mapping puts them in the
+    /// centred 16:9 box. Card measured on 2580x1080 footage: its header bar
+    /// spans 0.8411..0.9841 of the frame width, 0.2519 down.
+    #[test]
+    fn the_death_card_and_bar_are_pinned_to_the_screen() {
+        let card = [0.786, 0.2519, 0.1926, 0.03];
+        let (card_anchor, bar_anchor) = (Some([1.0, 0.5]), Some([0.5, 1.0]));
+        let bar = [0.2, 0.9, 0.6, 0.1];
+        // 16:9: both layers are the reference, same rect either way.
+        for (w, h) in [(1920, 1080), (2560, 1440)] {
+            let g = Geometry::new(&HudLayout::default(), w, h);
+            assert!(close(g.rect(card, card_anchor), g.rect(card, None)));
+            assert!(close(g.rect(bar, bar_anchor), g.rect(bar, None)));
+            assert!(close(g.rect(card, card_anchor), card));
+        }
+        // 21:9: the card sits where it was measured, mostly outside the
+        // centred box (x 0.1275..0.8725).
+        let g = Geometry::new(&HudLayout::default(), 2580, 1080);
+        let c = g.rect(card, card_anchor);
+        assert!((c[0] - 0.8411).abs() < 2e-3 && (c[0] + c[2] - 0.9841).abs() < 2e-3, "{c:?}");
+        assert!(g.rect(card, None)[0] < 0.8411 - 0.01 && g.rect(card, None)[0] + g.rect(card, None)[2] > 0.99 - 0.2 && g.rect(card, None)[0] + g.rect(card, None)[2] < 0.9);
+        // The bar is centred and unscaled, so the same either way.
+        assert!(close(g.rect(bar, bar_anchor), g.rect(bar, None)));
+        // 32:9: the card is wholly outside the box (0.25..0.75).
+        let g = Geometry::new(&HudLayout::default(), 3840, 1080);
+        let c = g.rect(card, card_anchor);
+        assert!(c[0] > 0.89 && c[0] + c[2] > 0.98 && c[0] + c[2] < 1.0, "{c:?}");
+        assert!(g.rect(card, None)[0] + g.rect(card, None)[2] <= 0.76);
+        // 16:10 with HUD Fill: the bar hugs the bottom edge, 5% of the
+        // screen below where the menu box maps it.
+        let g = Geometry::new(&HudLayout::default(), 1920, 1200);
+        let (hud, menu) = (g.rect(bar, bar_anchor), g.rect(bar, None));
+        assert!((hud[1] + hud[3] - 1.0).abs() < 1e-3 && (menu[1] + menu[3] - 0.95).abs() < 1e-3);
+        // With the HUD boxed to 16:9 as well, one mapping again.
+        let boxed = Geometry::new(&HudLayout { hud_aspect: Some(REF_ASPECT), ..Default::default() }, 1920, 1200);
+        assert!(close(boxed.rect(bar, bar_anchor), boxed.rect(bar, None)));
     }
 
     #[test]

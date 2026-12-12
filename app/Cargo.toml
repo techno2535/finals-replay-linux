@@ -5,9 +5,9 @@ edition = "2024"
 description = "Lightweight auto-recorder and match reporter for THE FINALS"
 default-run = "finals-replay"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/QuentinSoftpaw/finals-replay"
-homepage = "https://github.com/QuentinSoftpaw/finals-replay"
-authors = ["QuentinSoftpaw"]
+repository = "https://github.com/techno2535/finals-replay-linux"
+homepage = "https://github.com/techno2535/finals-replay-linux"
+authors = ["QuentinSoftpaw", "techno2535 (Linux port)"]
 
 [[bin]]
 name = "finals-replay"
@@ -43,12 +43,32 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-updater = "2"
 windows-capture = "2.0.1"
 windows-future = "0.3"
 windows-core = "0.62"
-tauri-plugin-updater = "2"
 
-[dependencies.windows]
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+dirs = "6"
+gstreamer = { version = "0.25", features = ["v1_24"] }
+gstreamer-allocators = { version = "0.25", features = ["v1_24"] }
+gstreamer-app = { version = "0.25", features = ["v1_24"] }
+gstreamer-video = { version = "0.25", features = ["v1_24"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-native"] }
+sha2 = "0.11"
+# Frame source: the compositor's own window capture (ext-image-copy-capture) into
+# GPU buffers allocated through GBM.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-scanner = "0.31"
+wayland-backend = "0.3"
+gbm = { version = "0.18", default-features = false }
+
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "Foundation",

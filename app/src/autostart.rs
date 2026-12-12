@@ -19,10 +19,12 @@ pub fn started_in_tray<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> boo
     args.into_iter().any(|a| a.as_ref() == TRAY_ARG)
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 /// Adds (pointing at the running executable) or removes the Run entry.
 pub fn apply(enabled: bool) -> anyhow::Result<()> {
     use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW};
@@ -47,6 +49,13 @@ pub fn apply(enabled: bool) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// The platform's start-at-login entry: `apply`.
+#[cfg(target_os = "linux")]
+#[path = "linux/autostart.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+pub use platform::apply;
 
 #[cfg(test)]
 mod tests {

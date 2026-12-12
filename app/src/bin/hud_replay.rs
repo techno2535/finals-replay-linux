@@ -6,10 +6,11 @@
 //!       Re-run the detector and session grouping over a diagnostics capture
 //!       (observations.jsonl, or the saved frames with --reocr).
 //!   hud-replay vod <video.mp4> --player NAME [--from T] [--to T] [--hud-scale X]
-//!                [--layout layout.json] [--out <recordings dir>] [--quiet]
+//!                [--layout layout.json] [--out <recordings dir>] [--dump-obs FILE] [--quiet]
 //!       Analyse a video file (stream VOD, clip) as if it were played live.
 //!   hud-replay capture-test <process.exe> <seconds> <out_dir> [--quality low|medium|high]
 //!                [--engine standard|hardware] [--chunk SECS] [--no-audio] [--mic[=ID]]
+//!                [--store ROOT] [--no-ocr]
 //!       Record a window through the real capture/encode/audio path, printing
 //!       per-chunk capture/encode cost and the process's CPU use.
 //!   hud-replay health <chunks_dir|file.mp4> [--json]
@@ -22,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use finals_core::capture::{Capture, CaptureEvent, OcrFrame, RecordConfig, Shared};
+use finals_core::capture::{CaptureEvent, OcrFrame, RecordConfig, Shared};
 use finals_core::detector::Detector;
 use finals_core::hud::HudProfile;
 use finals_core::ocr::{Image, Ocr};
@@ -30,12 +31,6 @@ use finals_core::session::{FinalizeReason, SessionManager};
 use finals_core::settings::{CaptureEngine, Quality};
 use finals_core::types::{Observation, Signal};
 use finals_core::{audio, game};
-use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, ExifOrientationMode, ColorManagementMode, BitmapTransform};
-use windows::Storage::{FileAccessMode, StorageFile};
-use windows::core::HSTRING;
-use windows_capture::capture::GraphicsCaptureApiHandler;
-use windows_capture::settings::*;
-use windows_capture::window::Window;
 
 fn arg_value(args: &[String], key: &str) -> Option<String> {
     args.iter().position(|a| a == key).and_then(|i| args.get(i + 1).cloned())
@@ -49,21 +44,7 @@ fn load_profile(args: &[String]) -> Result<HudProfile> {
 }
 
 fn load_image(path: &Path) -> Result<Image> {
-    let abs = std::path::absolute(path)?;
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(abs.as_os_str()))?.join()?;
-    let stream = file.OpenAsync(FileAccessMode::Read)?.join()?;
-    let dec = BitmapDecoder::CreateAsync(&stream)?.join()?;
-    let (w, h) = (dec.PixelWidth()?, dec.PixelHeight()?);
-    let pd = dec
-        .GetPixelDataTransformedAsync(
-            BitmapPixelFormat::Bgra8,
-            BitmapAlphaMode::Premultiplied,
-            &BitmapTransform::new()?,
-            ExifOrientationMode::IgnoreExifOrientation,
-            ColorManagementMode::DoNotColorManage,
-        )?
-        .join()?;
-    let bytes = pd.DetachPixelData()?.to_vec();
+    let (w, h, bytes) = finals_core::platform::decode_image(path)?;
     // Frames are saved as captured, with the game's layout beside them
     // (diagnostics/<run>/layout.json): read them as the live reader did.
     let layout = [path.parent(), path.parent().and_then(|p| p.parent())]
@@ -137,27 +118,44 @@ struct Analysis {
     last_tick: i64,
     t_first: i64,
     started: bool,
+    /// The menu's RS-within-division reads, kept outside any session as the engine does.
+    menu_rs: Vec<(i64, i32)>,
 }
 
 impl Analysis {
     fn new(prof: HudProfile, player: &str) -> Self {
-        Self { det: Detector::new(prof, player), mgr: SessionManager::new(player), sessions: Vec::new(), last_tick: 0, t_first: 0, started: false }
+        Self { det: Detector::new(prof, player), mgr: SessionManager::new(player), sessions: Vec::new(), last_tick: 0, t_first: 0, started: false, menu_rs: Vec::new() }
     }
 
     fn handle(&mut self, s: Signal) {
+        if let Signal::MenuRs { t, within } = &s {
+            self.menu_rs.push((*t, *within));
+        }
         let show_kills = std::env::args().any(|a| a == "--kills");
         let show_rosters = std::env::args().any(|a| a == "--rosters");
         let quiet = std::env::args().any(|a| a == "--quiet");
-        if !quiet && (!matches!(s, Signal::InMatch { .. } | Signal::Kill { .. } | Signal::Roster { .. } | Signal::Menu { .. }) || (show_kills && matches!(s, Signal::Kill { .. })) || (show_rosters && matches!(s, Signal::Roster { .. }))) {
+        if !quiet && (!matches!(s, Signal::InMatch { .. } | Signal::Kill { .. } | Signal::Roster { .. } | Signal::Menu { .. } | Signal::TeamSeeds { .. }) || (show_kills && matches!(s, Signal::Kill { .. })) || (show_rosters && matches!(s, Signal::Roster { .. }))) {
             println!("{}  {}", clock(s.t(), self.t_first), serde_json::to_string(&s).unwrap());
         }
+        // The final result tab's team seeds after the report was saved.
+        if let Signal::TeamSeeds { t, reads } = &s {
+            if self.mgr.session.is_none() && reads.iter().any(|r| !r.solo && r.rs.is_some()) {
+                if let Some(last) = self.sessions.last_mut() {
+                    if last.ended_ms.is_some_and(|e| *t >= e && t - e < 20 * 60_000) {
+                        finals_core::session::apply_seeds(last, reads);
+                    }
+                }
+                return;
+            }
+        }
         // Post-match screens after the report was saved (as the engine does).
-        if matches!(s, Signal::FinalStats { .. } | Signal::FinalBoard { .. } | Signal::RsUpdate { .. }) && self.mgr.session.is_none() {
+        if matches!(s, Signal::FinalStats { .. } | Signal::FinalBoard { .. } | Signal::RsUpdate { .. } | Signal::TeamCards { .. }) && self.mgr.session.is_none() {
             if let Some(last) = self.sessions.last_mut() {
                 let recent = last.ended_ms.is_some_and(|e| s.t() >= e && s.t() - e < 20 * 60_000);
                 if recent {
                     match s {
                         Signal::RsUpdate { .. } => finals_core::session::apply_rs_update(last, &s),
+                        Signal::TeamCards { cards, .. } => finals_core::team::apply(last, &cards),
                         _ => finals_core::session::apply_final(last, &s),
                     };
                 }
@@ -322,7 +320,16 @@ fn cmd_replay(args: &[String]) -> Result<()> {
         run.feed(o);
     }
     let t_first = run.t_first;
+    let menu_rs = run.menu_rs.clone();
     let mut sessions = run.finish(observations.last().map(|o| o.t_ms).unwrap_or(0));
+    // --ranked-json FILE [--coverage coverage.json]: the sessions as saved
+    // after the store's menu-reading and ranked cross-check pass.
+    if let Some(p) = arg_value(args, "--ranked-json") {
+        finals_core::ranked::apply_menu_readings(&mut sessions, &menu_rs);
+        let cov: Vec<(i64, i64)> = arg_value(args, "--coverage").and_then(|c| std::fs::read_to_string(c).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        finals_core::ranked::heal(&mut sessions, &cov);
+        std::fs::write(p, serde_json::to_string_pretty(&sessions)?)?;
+    }
     // --out <dir>: save the re-analysed reports (chunks attached from the
     // recordings folder that holds this diagnostics capture).
     if let Some(out) = arg_value(args, "--out") {
@@ -369,9 +376,7 @@ struct Segment {
 /// (judged by a detector of its own). Segments run on their own threads.
 #[allow(clippy::too_many_arguments)]
 fn read_segment(file: &Path, from: i64, to: i64, base: i64, layout: &finals_core::layout::HudLayout, prof: &HudProfile, player: &str, done: &std::sync::atomic::AtomicI64, show: bool, dur: Option<i64>, started: Instant) -> Result<Segment> {
-    unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-    }
+    finals_core::platform::init_thread_com();
     let mut reader = finals_core::video::VideoReader::open(file)?;
     let ocr = Ocr::new()?;
     let regions = finals_core::ocr::region_order(prof);
@@ -380,6 +385,7 @@ fn read_segment(file: &Path, from: i64, to: i64, base: i64, layout: &finals_core
     let mut last_run: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     let mut seg = Segment { observations: Vec::new(), frames: 0, reads: 0, ocr_time: Duration::ZERO, last_t: base + from };
     let mut boost_until = 0i64;
+    let mut gate = finals_core::ocr::DeathGate::new();
     let mut prev = from;
     let mut next_note = 60_000i64;
     reader.sample(from, to, pace, &mut |t, img| {
@@ -394,9 +400,13 @@ fn read_segment(file: &Path, from: i64, to: i64, base: i64, layout: &finals_core
             if t_abs - last_run.get(name).copied().unwrap_or(i64::MIN / 2) < every - 60 {
                 continue;
             }
+            if !gate.allows(name, t_abs) {
+                continue;
+            }
             last_run.insert(name.clone(), t_abs);
             let t0 = Instant::now();
             let lines = finals_core::ocr::recognize_region(&ocr, prof, name, r, &frame)?;
+            gate.note(prof, name, t_abs, &lines);
             seg.ocr_time += t0.elapsed();
             seg.reads += 1;
             let o = Observation { t_ms: t_abs, region: name.clone(), lines };
@@ -464,9 +474,19 @@ fn cmd_vod(args: &[String]) -> Result<()> {
     });
     let mut run = Analysis::new(prof.clone(), &player);
     let (mut frames, mut reads, mut ocr_time, mut last_t) = (0u64, 0u64, Duration::ZERO, base);
+    // --dump-obs FILE: the OCR reads as observations.jsonl lines, to re-run
+    // the detector over them without reading the video again.
+    let mut dump = match arg_value(args, "--dump-obs") {
+        Some(p) => Some(std::io::BufWriter::new(std::fs::File::create(p)?)),
+        None => None,
+    };
     for seg in segments {
         let seg = seg?;
         for o in &seg.observations {
+            if let Some(d) = dump.as_mut() {
+                use std::io::Write;
+                writeln!(d, "{}", serde_json::to_string(o)?)?;
+            }
             run.feed(o);
         }
         frames += seg.frames;
@@ -507,6 +527,83 @@ fn cmd_vod(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// team-backfill <store root> [--session ID] [--dry-run | --write]: the team
+/// scorecard of games already played, read from their footage (the TEAM
+/// PERFORMANCE tab over several frames, else the scoreboards' sums). Prints
+/// what it finds; with --write the team block goes into the report's JSON
+/// (nothing else in it changes, the original kept as `<id>.json.bak-team`).
+/// Decodes on the CPU at the lowest priority and stops if the game starts.
+fn cmd_team_backfill(args: &[String]) -> Result<()> {
+    use finals_core::team::{TeamScore, TeamSource};
+    let root = args.get(2).context("usage: team-backfill <store root> [--session ID] [--dry-run | --write]")?;
+    let write = args.iter().any(|a| a == "--write");
+    if write && args.iter().any(|a| a == "--dry-run") {
+        anyhow::bail!("--write and --dry-run don't go together");
+    }
+    let game_name = finals_core::settings::Settings::default().game_process;
+    let playing = move || finals_core::game::find_process(&game_name).is_some();
+    if playing() {
+        anyhow::bail!("the game is running: not reading footage next to it");
+    }
+    let store = finals_core::store::Store::new(Path::new(root))?;
+    let only = arg_value(args, "--session");
+    let mut sessions = store.list_sessions();
+    sessions.sort_by_key(|s| s.started_ms);
+    let show = |t: &TeamScore| {
+        println!("    {}", match t.source { TeamSource::Summary => "from the TEAM PERFORMANCE tab", TeamSource::Scoreboard => "from scoreboard" });
+        for c in &t.cards {
+            let st = |k: &str| c.stats.get(k).map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+            let best = c.best.join(",");
+            println!(
+                "    {:<18}{} tag {:<6} lvl {:<4} career {}/{}/{}  {}/{}/{}/{}/{}/{}/{}/{}  best [{best}]",
+                c.name,
+                if c.own { " (you)" } else { "      " },
+                c.tag.as_deref().unwrap_or("-"),
+                c.level.map(|l| l.to_string()).unwrap_or_else(|| "-".into()),
+                c.wins.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                c.career_elims.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                c.career_revives.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                st("combat"), st("objective"), st("support"), st("elims"), st("assists"), st("deaths"), st("revives"), st("objectives"),
+            );
+        }
+    };
+    for s in sessions.iter().filter(|s| only.as_deref().is_none_or(|o| o == s.id)) {
+        println!("{} {} {}", s.id, s.mode.as_deref().unwrap_or("?"), s.map.as_deref().unwrap_or("?"));
+        if s.footage_deleted || s.chunks.is_empty() || s.ended_ms.is_none() {
+            println!("    no footage");
+            continue;
+        }
+        if s.team.as_ref().is_some_and(|t| t.source == TeamSource::Summary) {
+            println!("    already has the team card");
+            continue;
+        }
+        let t0 = Instant::now();
+        let read = finals_core::postmatch::read_team(s, &|f| store.chunk_path(f), &|| playing())?;
+        let mut done = s.clone();
+        done.team = None;
+        if !read.as_ref().is_some_and(|cards| finals_core::team::apply(&mut done, cards)) {
+            done.team = finals_core::team::from_scoreboards(s);
+        }
+        eprintln!("    ({:.0} s)", t0.elapsed().as_secs_f32());
+        let Some(team) = done.team.as_ref() else {
+            println!("    not shown (no TEAM PERFORMANCE frames, no scoreboard rows)");
+            continue;
+        };
+        show(team);
+        if write {
+            let path = store.sessions_dir().join(format!("{}.json", s.id));
+            let raw = std::fs::read_to_string(&path)?;
+            let patched = finals_core::team::patch_json(&raw, team)?;
+            let bak = path.with_extension("json.bak-team");
+            anyhow::ensure!(!bak.exists(), "{} exists already", bak.display());
+            std::fs::copy(&path, &bak)?;
+            finals_core::store::write_atomic(&path, patched.as_bytes())?;
+            println!("    written (original: {})", bak.display());
+        }
+    }
+    Ok(())
+}
+
 fn cmd_capture_test(args: &[String]) -> Result<()> {
     let exe = args.get(2).context("process name required")?;
     let secs: u64 = args.get(3).context("seconds required")?.parse()?;
@@ -525,8 +622,17 @@ fn cmd_capture_test(args: &[String]) -> Result<()> {
     let audio_on = !args.iter().any(|a| a == "--no-audio");
     // --mic mixes in the default microphone, --mic=<device id> a chosen one.
     let mic = args.iter().find_map(|a| if a == "--mic" { Some(String::new()) } else { a.strip_prefix("--mic=").map(str::to_string) }).filter(|_| audio_on);
+    // --store <root> records into that store's chunks folder and prunes it.
+    let store = arg_value(args, "--store").map(|r| finals_core::store::Store::new(Path::new(&r))).transpose()?;
+    let out = store.as_ref().map(|s| s.chunks_dir()).unwrap_or(out);
     std::fs::create_dir_all(&out)?;
-    let (pid, hwnd) = game::find_game_window(exe).ok_or_else(|| anyhow!("no window for {exe}"))?;
+    // On Linux a Hyprland window address (`0x...`) can be given instead of a
+    // process name, to capture any window (a test window on a hidden workspace).
+    #[cfg(target_os = "linux")]
+    let by_address = exe.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()).map(|a| (0, game::WindowId(a)));
+    #[cfg(not(target_os = "linux"))]
+    let by_address = None;
+    let (pid, hwnd) = by_address.or_else(|| game::find_game_window(exe)).ok_or_else(|| anyhow!("no window for {exe}"))?;
     println!("capturing {exe} pid={pid} size={:?}", game::window_size(hwnd));
 
     let (ocr_tx, ocr_rx) = crossbeam_channel::bounded::<OcrFrame>(1);
@@ -543,22 +649,22 @@ fn cmd_capture_test(args: &[String]) -> Result<()> {
     let cpu0 = process_cpu_100ns();
     let wall0 = Instant::now();
     let audio_stop = Arc::new(AtomicBool::new(false));
-    let audio_thread = audio::spawn(audio_tx, audio_stop.clone(), Arc::new(parking_lot::Mutex::new(mic.clone().map(|device| audio::MicSetup { device, volume: 100 }))));
-    let fps = quality.preset().fps as u64;
-    let cs = Settings::new(
-        Window::from_raw_hwnd(hwnd.0),
-        CursorCaptureSettings::WithoutCursor,
-        DrawBorderSettings::WithoutBorder,
-        SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(Duration::from_micros(1_000_000 / fps * 9 / 10)),
-        DirtyRegionSettings::Default,
-        ColorFormat::Bgra8,
-        shared.clone(),
-    );
-    let control = Capture::start_free_threaded(cs).map_err(|e| anyhow!("{e}"))?;
+    // With --no-audio nothing is captured at all (not even the game's stream).
+    let audio_thread = audio_on.then(|| audio::spawn(audio_tx, audio_stop.clone(), Arc::new(parking_lot::Mutex::new(mic.clone().map(|device| audio::MicSetup { device, volume: 100 })))));
+    let fps = quality.preset().fps;
+    let control = finals_core::capture::start(shared.clone(), hwnd, fps)?;
 
     // OCR a couple of grabs on the side to exercise that path too.
+    // --no-ocr only counts the frames, to measure the capture path alone.
+    let count_only = args.iter().any(|a| a == "--no-ocr");
     let ocr_thread = std::thread::spawn(move || -> Result<u32> {
+        if count_only {
+            let mut n = 0;
+            while ocr_rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+                n += 1;
+            }
+            return Ok(n);
+        }
         let ocr = Ocr::new()?;
         let prof = HudProfile::default_profile();
         let mut n = 0;
@@ -585,6 +691,12 @@ fn cmd_capture_test(args: &[String]) -> Result<()> {
                     if let Some(p) = shared.last_perf.lock().clone() {
                         println!("  perf {}", p.line());
                     }
+                    // --store: index the chunk and prune the rolling buffer the way the engine does.
+                    if let Some(store) = &store {
+                        let _ = store.add_chunk(c);
+                        let removed = store.prune_unreferenced(finals_core::clock::now_ms(), None, 4 * 60_000);
+                        println!("  buffer pruned: {removed:?}; {} chunks indexed, {} MB on disk", store.load_chunks().len(), store.footage_bytes() / 1_000_000);
+                    }
                 }
                 CaptureEvent::Error(e) => println!("ERROR {e}"),
                 CaptureEvent::Closed => println!("window closed"),
@@ -593,9 +705,11 @@ fn cmd_capture_test(args: &[String]) -> Result<()> {
     }
     shared.want_record.store(false, Ordering::Relaxed);
     std::thread::sleep(Duration::from_millis(300));
-    control.stop().map_err(|e| anyhow!("{e}"))?;
+    control.stop()?;
     audio_stop.store(true, Ordering::Relaxed);
-    let _ = audio_thread.join();
+    if let Some(t) = audio_thread {
+        let _ = t.join();
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         match ev_rx.recv_timeout(Duration::from_millis(500)) {
@@ -627,16 +741,7 @@ fn cmd_capture_test(args: &[String]) -> Result<()> {
 
 /// User + kernel CPU time of this process, in 100 ns units.
 fn process_cpu_100ns() -> i64 {
-    use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-    unsafe {
-        if GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u).is_err() {
-            return 0;
-        }
-    }
-    let f = |t: FILETIME| ((t.dwHighDateTime as i64) << 32) | t.dwLowDateTime as i64;
-    f(k) + f(u)
+    finals_core::platform::process_cpu_100ns()
 }
 
 /// A reference (16:9 1080p) frame drawn the way the game would draw it at
@@ -851,9 +956,7 @@ fn cmd_health(args: &[String]) -> Result<()> {
 
 fn main() -> Result<()> {
     finals_core::logging::init(None);
-    unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-    }
+    finals_core::platform::init_thread_com();
     let args: Vec<String> = std::env::args().collect();
     fn cmd_align(args: &[String]) -> anyhow::Result<()> {
         // hud-replay align <session.json> <chunks_dir> [out.json]
@@ -876,6 +979,7 @@ fn main() -> Result<()> {
         Some("ocr") => cmd_ocr(&args),
         Some("replay") => cmd_replay(&args),
         Some("vod") => cmd_vod(&args),
+        Some("team-backfill") => cmd_team_backfill(&args),
         Some("capture-test") => cmd_capture_test(&args),
         Some("health") => cmd_health(&args),
         Some("align") => cmd_align(&args),

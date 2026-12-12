@@ -54,6 +54,26 @@
       "scale": 1.5,
       "every_ms": 1000
     },
+    "card": {
+      "rect": [
+        0.68,
+        0.2,
+        0.32,
+        0.26
+      ],
+      "scale": 1.5,
+      "every_ms": 1000
+    },
+    "bar": {
+      "rect": [
+        0.2,
+        0.9,
+        0.6,
+        0.1
+      ],
+      "scale": 1.5,
+      "every_ms": 1000
+    },
     "sb_rs": {
       "rect": [
         0.2,
@@ -119,7 +139,9 @@
     ],
     "death_screen_regions": [
       "center",
-      "full"
+      "full",
+      "card",
+      "bar"
     ],
     "death_killer_pattern": "(?:ELIMINATED|KILLED) BY\\s+(.+)$",
     "match_timer": "^\\s*\\d{1,2}\\s*[:.]\\s*\\d{2}\\s*$",

@@ -1,15 +1,24 @@
 //! Find the game process and its main window. Read-only queries only: nothing
 //! is injected into or opened inside the game process (anti-cheat friendly).
 
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+#[cfg(windows)]
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId, GW_OWNER, IsIconic,
     IsWindowVisible,
 };
+#[cfg(windows)]
 use windows::core::BOOL;
+
+/// A top-level window of the game, as the platform names it: an `HWND` on
+/// Windows (the Linux one is in `linux/game.rs`).
+#[cfg(windows)]
+pub type WindowId = HWND;
 
 /// First running process with this executable name.
 pub fn find_process(exe_name: &str) -> Option<u32> {
@@ -17,7 +26,7 @@ pub fn find_process(exe_name: &str) -> Option<u32> {
 }
 
 /// The process (of possibly several with this name) that owns the largest window.
-pub fn find_game_window(exe_name: &str) -> Option<(u32, HWND)> {
+pub fn find_game_window(exe_name: &str) -> Option<(u32, WindowId)> {
     find_processes(exe_name).into_iter().filter_map(|pid| find_main_window(pid).map(|h| (pid, h))).max_by_key(|(_, h)| {
         window_size(*h).map(|(w, hh)| w as u64 * hh as u64).unwrap_or(0)
     })
@@ -54,6 +63,7 @@ fn glob(p: &str, s: &str) -> bool {
     true
 }
 
+#[cfg(windows)]
 pub fn find_processes(exe_pattern: &str) -> Vec<u32> {
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Vec::new() };
@@ -76,11 +86,13 @@ pub fn find_processes(exe_pattern: &str) -> Vec<u32> {
     }
 }
 
+#[cfg(windows)]
 struct Search {
     pid: u32,
     best: Option<(HWND, i64)>,
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
     unsafe {
         let s = &mut *(lp.0 as *mut Search);
@@ -99,6 +111,7 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
     }
 }
 
+#[cfg(windows)]
 /// Largest visible top-level window of the process.
 pub fn find_main_window(pid: u32) -> Option<HWND> {
     let mut s = Search { pid, best: None };
@@ -108,14 +121,17 @@ pub fn find_main_window(pid: u32) -> Option<HWND> {
     s.best.map(|b| b.0)
 }
 
+#[cfg(windows)]
 pub fn is_minimized(hwnd: HWND) -> bool {
     unsafe { IsIconic(hwnd).as_bool() }
 }
 
+#[cfg(windows)]
 pub fn is_foreground(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd }
 }
 
+#[cfg(windows)]
 pub fn window_size(hwnd: HWND) -> Option<(u32, u32)> {
     let mut r = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut r).ok()? };
@@ -135,3 +151,9 @@ mod tests {
         assert!(!name_matches("Discovery.exe", "Discovery-d.exe"));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "linux/game.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+pub use platform::*;

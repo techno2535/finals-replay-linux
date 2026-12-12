@@ -1,0 +1,87 @@
+# Maintainer: techno2535 <261337669+techno2535@users.noreply.github.com>
+#
+# Builds the working tree this file lives in, so `makepkg -si` from here
+# installs whatever is checked out. The OCR models are fetched as sources
+# (SHA-256 pinned, the same values app/src/linux/ocr_paddle.rs checks).
+
+pkgname=finals-replay
+pkgver=0.5.0
+pkgrel=1
+pkgdesc='Auto-recorder and match reporter for THE FINALS (Linux port: Hyprland, PipeWire, VA-API)'
+arch=(x86_64)
+url='https://github.com/techno2535/finals-replay-linux'
+license=(GPL-3.0-or-later)
+# onnxruntime is linked statically by the ort crate (no libonnxruntime.so).
+# libayatana-appindicator is dlopen()ed by the tray icon, pipewire provides
+# pw-dump, xdg-utils provides xdg-open; none show up in ldd.
+depends=(
+  webkit2gtk-4.1 gtk3 libayatana-appindicator openssl
+  gstreamer gst-plugins-base-libs gst-plugins-good gst-plugins-bad
+  gst-plugin-pipewire gst-plugin-va gst-libav
+  libva mesa libdrm wayland pipewire xdg-utils
+)
+makedepends=(cargo git imagemagick)
+optdepends=('hyprland: the compositor the app captures the game window from')
+options=(!lto)
+source=(
+  'det.onnx::https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx'
+  'rec.onnx::https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/rec.onnx'
+  'dict.txt::https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/english/dict.txt'
+)
+sha256sums=(
+  'd2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9'
+  '4e16deb22c4da6468bdca539b2cd3c8687825538b67109177c47d359ab994cd7'
+  'e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6'
+)
+
+_root="$(realpath "$startdir/../..")"
+
+pkgver() {
+  cd "$_root"
+  local v
+  v=$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)
+  if git rev-parse --git-dir >/dev/null 2>&1; then
+    printf '%s.r%s.g%s' "$v" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+  else
+    printf '%s' "$v"
+  fi
+}
+
+prepare() {
+  cd "$_root/app"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+  cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+
+build() {
+  cd "$_root/app"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+  # tauri/custom-protocol is what `cargo tauri build` turns on: the UI in ../ui
+  # is compiled into the binary instead of being fetched from a dev server.
+  # The ort crate downloads its static ONNX Runtime during this step.
+  # Keep the build machine's paths (home folder, user name) out of the binary's
+  # panic messages and debug info.
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$CARGO_TARGET_DIR=/target --remap-path-prefix=$_root=/src"
+  cargo build --release --locked --bin finals-replay --features tauri/custom-protocol
+}
+
+package() {
+  local target="${CARGO_TARGET_DIR:-$srcdir/target}"
+  install -Dm755 "$target/release/finals-replay" "$pkgdir/usr/bin/finals-replay"
+  install -Dm755 "$startdir/finals-replay-clip" "$pkgdir/usr/bin/finals-replay-clip"
+
+  local m
+  for m in det.onnx rec.onnx dict.txt; do
+    install -Dm644 "$srcdir/$m" "$pkgdir/usr/share/finals-replay/ocr-models/$m"
+  done
+
+  install -Dm644 "$startdir/finals-replay.desktop" "$pkgdir/usr/share/applications/finals-replay.desktop"
+
+  local s
+  for s in 32 48 64 128 256 512; do
+    install -d "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps"
+    magick "$_root/app/icons/icon.png" -resize "${s}x${s}" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/finals-replay.png"
+  done
+
+  install -Dm644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

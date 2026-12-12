@@ -10,21 +10,30 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use anyhow::Result;
 use parking_lot::Mutex;
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient,
     IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
 };
+#[cfg(windows)]
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 
+#[cfg(windows)]
 use crate::audio_mix::{MicTimeline, gain_of, meter_level, scale};
-use crate::encoder::{AUDIO_BLOCK, AUDIO_CHANNELS, AUDIO_RATE};
+use crate::encoder::AUDIO_RATE;
+#[cfg(windows)]
+use crate::encoder::{AUDIO_BLOCK, AUDIO_CHANNELS};
 
+#[cfg_attr(not(windows), allow(dead_code))]
 /// Most audio queued for playback (80 ms); older audio is dropped.
 const MAX_QUEUED: usize = AUDIO_RATE as usize * 80 / 1000;
+#[cfg_attr(not(windows), allow(dead_code))]
 /// Playback starts once this much is queued (20 ms), to ride out jitter.
 const START_QUEUED: usize = AUDIO_RATE as usize * 20 / 1000;
+#[cfg_attr(not(windows), allow(dead_code))]
 /// The check ends itself when its level goes unread this long (the Settings
 /// page closed without stopping it).
 const UNWATCHED: Duration = Duration::from_secs(2);
@@ -78,6 +87,7 @@ impl Drop for MicTest {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 /// Audio waiting to be played: capped at `MAX_QUEUED`, oldest dropped, and
 /// held back until `START_QUEUED` has built up after running dry.
 #[derive(Debug, Default)]
@@ -86,6 +96,7 @@ struct PlayQueue {
     playing: bool,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl PlayQueue {
     fn push(&mut self, frames: &[[i16; 2]]) {
         self.frames.extend(frames.iter().copied());
@@ -107,6 +118,7 @@ impl PlayQueue {
     }
 }
 
+#[cfg(windows)]
 fn run(device: String, volume: &AtomicU32, level: &AtomicU32, stop: &Arc<AtomicBool>, read: &Mutex<Instant>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -164,6 +176,7 @@ fn run(device: String, volume: &AtomicU32, level: &AtomicU32, stop: &Arc<AtomicB
     let _ = mic.join();
 }
 
+#[cfg(windows)]
 /// The default output device, playing s16 stereo at `AUDIO_RATE`.
 struct Output {
     client: IAudioClient,
@@ -171,6 +184,7 @@ struct Output {
     size: u32,
 }
 
+#[cfg(windows)]
 impl Output {
     unsafe fn open() -> Result<Self> {
         unsafe {
@@ -212,6 +226,14 @@ impl Output {
         }
     }
 }
+
+/// The platform's capture-and-playback loop, `run`, which the check's thread
+/// runs (the Windows one plays through WASAPI).
+#[cfg(target_os = "linux")]
+#[path = "linux/mic_test.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+use platform::run;
 
 #[cfg(test)]
 mod tests {

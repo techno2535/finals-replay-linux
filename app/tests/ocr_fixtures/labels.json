@@ -1,0 +1,137 @@
+[
+ {
+  "file": "a_112__top0__0.jpg",
+  "kind": "top",
+  "mode": "has",
+  "rect": [
+   0.30000001192092896,
+   0.0,
+   0.4000000059604645,
+   0.10999999940395355
+  ],
+  "scale": 2.0,
+  "full_w": 1920,
+  "full_h": 1080,
+  "expected": "8:59"
+ },
+ {
+  "file": "a_161__top0__0.jpg",
+  "kind": "top",
+  "mode": "has",
+  "rect": [
+   0.30000001192092896,
+   0.0,
+   0.4000000059604645,
+   0.10999999940395355
+  ],
+  "scale": 2.0,
+  "full_w": 1920,
+  "full_h": 1080,
+  "expected": "8:10"
+ },
+ {
+  "file": "a_364__top0__0.jpg",
+  "kind": "top",
+  "mode": "has",
+  "rect": [
+   0.30000001192092896,
+   0.0,
+   0.4000000059604645,
+   0.10999999940395355
+  ],
+  "scale": 2.0,
+  "full_w": 1920,
+  "full_h": 1080,
+  "expected": "4:47"
+ },
+ {
+  "file": "a_644__top0__0.jpg",
+  "kind": "top",
+  "mode": "has",
+  "rect": [
+   0.30000001192092896,
+   0.0,
+   0.4000000059604645,
+   0.10999999940395355
+  ],
+  "scale": 2.0,
+  "full_w": 1920,
+  "full_h": 1080,
+  "expected": "0:04"
+ },
+ {
+  "file": "a_119__center0__0.jpg",
+  "kind": "center",
+  "mode": "has",
+  "rect": [
+   0.2199999988079071,
+   0.30000001192092896,
+   0.5600000023841858,
+   0.5199999809265137
+  ],
+  "scale": 1.5,
+  "full_w": 1920,
+  "full_h": 1080,
+  "expected": "TEAM STARTED CASHOUT BONUS $2,000"
+ },
+ {
+  "file": "a_91__perf0__0.png",
+  "kind": "perf",
+  "mode": "overlay",
+  "rect": [
+   0.0,
+   0.0,
+   1.0,
+   1.0
+  ],
+  "scale": 4.0,
+  "full_w": 1170,
+  "full_h": 20,
+  "expected": "158 6.3 6.0"
+ },
+ {
+  "file": "a_119__perf0__0.png",
+  "kind": "perf",
+  "mode": "overlay",
+  "rect": [
+   0.0,
+   0.0,
+   1.0,
+   1.0
+  ],
+  "scale": 4.0,
+  "full_w": 1170,
+  "full_h": 20,
+  "expected": "76 13.1 10.2"
+ },
+ {
+  "file": "a_133__perf0__0.png",
+  "kind": "perf",
+  "mode": "overlay",
+  "rect": [
+   0.0,
+   0.0,
+   1.0,
+   1.0
+  ],
+  "scale": 4.0,
+  "full_w": 1170,
+  "full_h": 20,
+  "expected": "30 33.3 24.1"
+ },
+ {
+  "file": "a_357__perf0__0.png",
+  "kind": "perf",
+  "mode": "overlay",
+  "rect": [
+   0.0,
+   0.0,
+   1.0,
+   1.0
+  ],
+  "scale": 4.0,
+  "full_w": 1170,
+  "full_h": 20,
+  "expected": "104 9.6 8.7"
+ }
+]

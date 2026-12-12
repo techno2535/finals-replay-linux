@@ -365,7 +365,7 @@ fn read_moov(f: &mut std::fs::File) -> Result<(u64, u64, Vec<u8>), String> {
 }
 
 /// Every video frame of a file, whole (for tests that rewrite streams).
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn raw_frames(path: &Path) -> Vec<Vec<u8>> {
     let mut f = std::fs::File::open(path).unwrap();
     let (_, _, moov) = read_moov(&mut f).unwrap();

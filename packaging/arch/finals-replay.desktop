@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Finals Replay
+Comment=Records THE FINALS and reports your matches
+Exec=finals-replay
+Icon=finals-replay
+Terminal=false
+Categories=AudioVideo;Video;
+StartupWMClass=finals-replay

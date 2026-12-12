@@ -6,7 +6,11 @@
 const T = window.__TAURI__;
 const invoke = T ? T.core.invoke : (cmd, args) => MockBackend.invoke(cmd, args);
 const listen = T ? T.event.listen : (ev, cb) => MockBackend.listen(ev, cb);
-const fileSrc = T ? (p) => T.core.convertFileSrc(p, "media") : (p) => p;
+// Filled in by boot() from the backend: the OS, and on Linux the local HTTP
+// address footage is served from (WebKitGTK can't play custom-scheme URLs).
+const platform = { os: "windows", mediaBase: null };
+const onLinux = () => platform.os === "linux";
+const fileSrc = T ? (p) => (platform.mediaBase ? platform.mediaBase + encodeURIComponent(p) : T.core.convertFileSrc(p, "media")) : (p) => p;
 
 const state = {
   status: null,
@@ -209,6 +213,26 @@ function rsHtml(r, big = false) {
   return big
     ? `<div class="total rs ${cls}" title="${tip}"><b>${sign(r.total)}</b><small>RS</small></div>`
     : `<span class="rs ${cls}" title="${tip}">${sign(r.total)} RS</span>`;
+}
+// Tournament seed (rank by team RS), once read: a chip for your own, and the
+// teams' table. Nothing when the game has none (other modes, older reports).
+function seedChip(seed, teams) {
+  if (!seed) return "";
+  return `<span class="badge seed" title="Your team's seed${teams ? ` of ${teams}` : ""}: rank by team RS going in">Seed ${seed}</span>`;
+}
+function seedLabel(t) {
+  if (t.seed == null) return "—";
+  return t.inferred ? `<span title="Inferred from RS order">${t.seed}*</span>` : `${t.seed}`;
+}
+function seedPanel(s) {
+  const ts = (s.ranked?.team_seeds || []).filter((t) => t.seed != null || t.rs != null);
+  if (ts.length < 2) return "";
+  const mine = (t) => s.ranked.seed != null && t.seed === s.ranked.seed;
+  const rows = ts.map((t) => `<tr class="${mine(t) ? "you" : ""}"><td class="seed-n">${seedLabel(t)}</td><td style="text-align:left">${esc(t.name)}${mine(t) ? ' <span class="note">your team</span>' : ""}</td><td>${t.rs != null ? t.rs.toLocaleString() + " RS" : "—"}</td></tr>`).join("");
+  const guess = ts.some((t) => t.inferred);
+  return `<div class="panel"><div class="row"><h2 style="margin:0">Tournament seeding</h2>${seedChip(s.ranked.seed, s.ranked.teams)}</div>
+    <table class="stats compact seeds"><thead><tr><th>Seed</th><th style="text-align:left">Team</th><th>Team RS</th></tr></thead><tbody>${rows}</tbody></table>
+    ${guess ? `<div class="note" style="margin-top:6px">* Worked out from the RS order; the game only shows a seed once a team is done.</div>` : ""}</div>`;
 }
 function resultBadge(s, live) {
   if (live) return `<span class="badge live">In progress</span>`;
@@ -437,14 +461,15 @@ function renderPill() {
 // ------------------------------------------------------------- routing
 function route() {
   const h = location.hash || "#/";
-  $$(".nav a").forEach((a) => a.classList.toggle("active", (h.startsWith("#/settings") && a.dataset.route === "settings") || ((h === "#/" || h.startsWith("#/game")) && a.dataset.route === "dashboard")));
+  $$(".nav a").forEach((a) => a.classList.toggle("active", (h.startsWith("#/settings") && a.dataset.route === "settings") || (h.startsWith("#/clips") && a.dataset.route === "clips") || ((h === "#/" || h.startsWith("#/game")) && a.dataset.route === "dashboard")));
   if (h.startsWith("#/settings")) return renderSettings();
+  if (h.startsWith("#/clips") && onLinux()) return renderClips(new URLSearchParams(h.split("?")[1] || "").get("open"));
   if (h.startsWith("#/ranked")) return renderRanked();
   const m = h.match(/^#\/game\/([^/?]+)/);
-  if (m) return renderReport(decodeURIComponent(m[1]));
+  if (m) return renderReport(decodeURIComponent(m[1]), Number(new URLSearchParams(h.split("?")[1] || "").get("t")) || null);
   return renderDashboard();
 }
-window.addEventListener("hashchange", () => { footage?.v.pause(); route(); });
+window.addEventListener("hashchange", () => { footage?.v.pause(); clipFbFlush?.(); route(); });
 
 // ------------------------------------------------------------- dashboard
 async function renderDashboard() {
@@ -492,7 +517,7 @@ function updateDashboardLive() {
   const s = state.status;
   const banner = [];
   if (s?.player_name_missing) banner.push(`<div class="banner"><div><b>Set your in-game name.</b></div><span class="spacer"></span><a class="btn primary" href="#/settings">Open settings</a></div>`);
-  if (s && !s.ocr_ok) banner.push(`<div class="banner err"><div><b>Text recognition unavailable.</b> <span class="sub">Install the English language pack in Windows.</span></div></div>`);
+  if (s && !s.ocr_ok) banner.push(`<div class="banner err"><div><b>Text recognition unavailable.</b> <span class="sub">${onLinux() ? "The text recognition models couldn't be loaded. See the log in the config folder." : "Install the English language pack in Windows."}</span></div></div>`);
   if (s?.profile_warning) banner.push(`<div class="banner err"><div>${esc(s.profile_warning)}</div></div>`);
   $("#dash-banner").innerHTML = banner.join("");
 
@@ -554,7 +579,7 @@ function updateDashboardLive() {
 
   const live = s?.skipped_mode ? null : s?.live;
   $("#dash-live").innerHTML = live ? `<div class="panel">
-      <div class="row"><h2 style="margin:0">Current game</h2><span class="badge live">Live</span><span class="sub">${modeLabel(live)} · started ${when(live.started_ms).time}</span><span class="spacer"></span>
+      <div class="row"><h2 style="margin:0">Current game</h2><span class="badge live">Live</span><span class="sub">${modeLabel(live)} · started ${when(live.started_ms).time}</span>${seedChip(live.seed)}<span class="spacer"></span>
         <button class="btn small" id="btn-bookmark" title="Add a bookmark at the current moment">Bookmark now</button>
         <button class="btn small" id="btn-finish" title="Close this game and build the report now">End game now</button></div>
       <div class="live-rounds">${live.matches.map((m, i) => `<div class="live-round ${!m.ended ? "current" : ""}">
@@ -562,7 +587,8 @@ function updateDashboardLive() {
           <div class="statline"><span class="e"><b>${m.stats.elims}</b>E</span><span class="d"><b>${m.stats.deaths}</b>D</span><span><b>${m.stats.assists}</b>A</span><span><b>${m.stats.revives}</b>R</span></div>
           <div class="note" style="margin-top:4px">${m.stats.team_cash != null ? "Team " + money(m.stats.team_cash) : ""}</div>
         </div>`).join("") || `<div class="note">Waiting for the first round to start…</div>`}</div>
-      ${live.recent.length ? `<div class="feed">${live.recent.map(([t, k, d]) => `<div><span class="num">${when(t).time}</span> · ${k === "elim" ? `<span style="color:var(--elim)">Elim</span>` : k === "death" ? `<span style="color:var(--death)">Death</span>` : "Bookmark"}${d ? " · " + esc(d) : ""}</div>`).join("")}</div>` : ""}
+      ${(live.team_seeds || []).filter((t) => t.seed != null).length > 1 ? `<div class="note" style="margin-top:8px">Seeds · ${live.team_seeds.filter((t) => t.seed != null).map((t) => `${t.inferred ? `<span title="Inferred from RS order">${t.seed}*</span>` : t.seed} ${esc(t.name.replace(/^The /, ""))}`).join(" · ")}</div>` : ""}
+      ${live.recent.length ? `<div class="feed">${live.recent.map(([t, k, d]) => `<div><span class="num">${when(t).time}</span> · ${k === "elim" ? `<span style="color:var(--elim)">Elim</span>` : k === "death" ? `<span style="color:var(--death)">Death</span>` : k === "clip" ? "Clip" : "Bookmark"}${d && k !== "clip" ? " · " + esc(d) : ""}</div>`).join("")}</div>` : ""}
     </div>` : "";
   const fin = $("#btn-finish"); if (fin) fin.onclick = () => { invoke("finish_session"); toast("Ending the game and building the report…"); };
   const bm = $("#btn-bookmark"); if (bm) bm.onclick = () => { invoke("add_live_bookmark"); toast("Bookmark added"); };
@@ -636,7 +662,7 @@ function paintGames() {
         <div class="stat" style="color:var(--death)">${t.deaths}</div>
         <div class="stat">${t.assists}</div>
         <div class="stat">${kd(t.elims, t.deaths)}</div>
-        <div class="stat">${s.footage_deleted ? `<span class="note">expired</span>` : gb(s.footage_bytes)}</div>
+        <div class="stat">${s.footage_deleted ? `<span class="note">${s.footage_deleted_by_user ? "deleted" : "expired"}</span>` : gb(s.footage_bytes)}</div>
         <div><button class="icon-btn del" title="Delete this game">✕</button></div>
       </div>`;
     }).join("")}</div>`;
@@ -652,11 +678,49 @@ function paintGames() {
     };
     $(".del", row).onclick = async (e) => {
       e.stopPropagation();
-      if (!confirm("Delete this game's report and footage? This can't be undone.")) return;
-      try { await invoke("delete_session", { id: row.dataset.id }); } catch (err) { toast(esc(err)); }
+      const id = row.dataset.id;
+      const has = !state.sessions?.find((x) => x.id === id)?.footage_deleted;
+      const pick = await askChoice({
+        title: has ? "Delete this game?" : "Delete this game's report?",
+        body: has ? "Footage only frees the space and keeps the report, stats and rank history. Everything also removes the report. This can't be undone." : "This removes the report. This can't be undone.",
+        choices: [...(has ? [{ id: "footage", label: "Delete footage only" }] : []), { id: "all", label: "Delete everything", primary: true }],
+      });
+      if (!pick) return;
+      try { await invoke(pick === "footage" ? "delete_footage" : "delete_session", { id }); } catch (err) { toast(esc(err)); }
       loadGames();
     };
   });
+}
+
+// A small dialog with a few choices; resolves to the chosen id, or null if cancelled.
+function askChoice({ title, body, choices }) {
+  return new Promise((resolve) => {
+    const el = document.createElement("div");
+    el.className = "setup-back";
+    el.innerHTML = `<div class="setup ask-dlg" role="dialog" aria-modal="true" aria-labelledby="ask-title">
+      <h1 id="ask-title">${esc(title)}</h1>
+      <div class="sub from">${esc(body)}</div>
+      <div class="row setup-actions"><button class="btn ghost" data-c="">Cancel</button><span class="spacer"></span>${choices.map((c) => `<button class="btn ${c.primary ? "primary" : "ghost"}" data-c="${esc(c.id)}">${esc(c.label)}</button>`).join("")}</div>
+    </div>`;
+    document.body.appendChild(el);
+    const done = (v) => { document.removeEventListener("keydown", onKey, true); el.classList.add("out"); setTimeout(() => el.parentNode && el.parentNode.removeChild(el), 180); resolve(v || null); };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } };
+    document.addEventListener("keydown", onKey, true);
+    el.addEventListener("click", (e) => { if (e.target === el) done(null); const b = e.target.closest("[data-c]"); if (b) done(b.dataset.c); });
+    setTimeout(() => el.querySelector(".btn.ghost")?.focus(), 50);
+  });
+}
+
+// WebKitGTK only offers the async clipboard to secure pages, so fall back to
+// copying out of a hidden text box.
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) { try { await navigator.clipboard.writeText(text); return; } catch { /* try the fallback */ } }
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;left:-9999px;top:0";
+  document.body.appendChild(ta); ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (!ok) throw new Error("copy failed");
 }
 
 // ------------------------------------------------------------- report
@@ -672,6 +736,7 @@ const ICON = {
   next: svg(`<rect x="13.8" y="4.5" width="2.2" height="11" rx="1" fill="currentColor"/><path d="M4 5.3v9.4a.7.7 0 0 0 1.1.6l6.5-4.7a.7.7 0 0 0 0-1.2L5.1 4.7a.7.7 0 0 0-1.1.6z" fill="currentColor"/>`),
   fs: svg(`<path d="M3.5 7.5v-4h4M12.5 3.5h4v4M16.5 12.5v4h-4M7.5 16.5h-4v-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`),
   fsExit: svg(`<path d="M7.5 3.5v4h-4M16.5 7.5h-4v-4M12.5 16.5v-4h4M3.5 12.5h4v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`),
+  clip: svg(`<path d="M5 3.5h10a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1zm3 3.2v6.6l5.5-3.3z" fill="currentColor"/>`),
   mark: svg(`<path d="M6 3.5h8a1 1 0 0 1 1 1v12l-5-3.2L5 16.5v-12a1 1 0 0 1 1-1z" fill="currentColor"/>`),
   pencil: svg(`<path d="M13.6 3.6a1.9 1.9 0 0 1 2.7 2.7l-8.6 8.6-3.6.9.9-3.6z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 5.2l2.8 2.8" stroke="currentColor" stroke-width="1.6"/>`),
   vol: (lvl) => svg(`<path d="M3 7.6h2.6L9.4 4.5a.5.5 0 0 1 .8.4v10.2a.5.5 0 0 1-.8.4L5.6 12.4H3a.6.6 0 0 1-.6-.6V8.2a.6.6 0 0 1 .6-.6z" fill="currentColor"/>${lvl === 0 ? `<path d="M13 7.5l5 5M18 7.5l-5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>` : `<path d="M12.6 7.4a3.6 3.6 0 0 1 0 5.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>${lvl > 1 ? `<path d="M14.9 5.1a6.8 6.8 0 0 1 0 9.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>` : ""}`}`),
@@ -795,7 +860,7 @@ class Footage {
   toggle() { if (this.cur < 0) return; this.v.paused ? this.v.play().catch(() => {}) : this.v.pause(); }
 }
 
-async function renderReport(id) {
+async function renderReport(id, at = null) {
   const app = $("#app");
   // "Loading" only if it's slow; otherwise the last page holds until the report is ready.
   const slow = setTimeout(() => setPage(`<div class="page"><div class="empty">Loading report…</div></div>`), 400);
@@ -806,7 +871,16 @@ async function renderReport(id) {
   clearTimeout(slow);
   const prev = state.report && state.report.view.session.id === id ? state.report : null;
   state.report = { view, matchIdx: prev ? prev.matchIdx : (view.session.matches.length === 1 ? 0 : -1), filter: prev && prev.filter === "team" ? "team" : "key", tab: prev ? prev.tab : "replay" };
+  // Opened from a clip: the round it was in, and the footage at that moment.
+  if (at != null) {
+    const mi = view.session.matches.findIndex((m) => at >= m.started_ms && (m.ended_ms == null || at <= m.ended_ms + 30000));
+    if (mi >= 0 && state.report.matchIdx >= 0) state.report.matchIdx = mi;
+    state.report.tab = "replay";
+  }
+  state.clips = null;
+  if (onLinux()) { try { state.clips = await invoke("list_clips"); } catch {} }
   drawReport();
+  if (at != null && footage) footage.seek(at, true);
   alignReport(id);
 }
 
@@ -946,7 +1020,7 @@ function rangeItems(filter = state.report.filter) {
   const out = [];
   for (const m of ms) {
     for (const e of m.events) {
-      const key = e.kind === "elim" || e.kind === "death" || e.kind === "bookmark" || e.kind === "assist";
+      const key = e.kind === "elim" || e.kind === "death" || e.kind === "bookmark" || e.kind === "assist" || e.kind === "clip";
       if (!key) continue;
       const it = { type: "mine", ...e, match: m };
       if (!solid(it)) continue;
@@ -975,6 +1049,9 @@ function rangeStats() {
   return matchIdx >= 0 ? s.matches[matchIdx].stats : s.totals;
 }
 
+// The saved clip a report's clip event refers to (its id is the event's detail).
+const clipFor = (e) => (state.clips || []).find((c) => c.id === e.detail) || null;
+
 function evLabel(e, origin) {
   const who = e.detail && !/^(Missed|Added|Manual)/.test(e.detail) ? e.detail : "";
   const range = e.status === "inferred" && e.range_start_ms != null ? `${clock(e.range_start_ms - origin)}–${clock(e.t_ms - origin)}` : "";
@@ -987,6 +1064,7 @@ function evLabel(e, origin) {
     case "assist": { const k = assistKill(e, e.match); return k ? `Assist <span class="arrow">·</span> ${nameHtml(k.killer, k.killer_team)} <span class="arrow">›</span> ${nameHtml(k.victim, k.victim_team)}` : "Assist"; }
     case "revive": return "Revive";
     case "bookmark": return esc(e.detail || "Bookmark");
+    case "clip": { const c = clipFor(e); return c ? `Clip <small>${esc(c.name)} · ${clock(c.duration_ms)}</small>` : `Clip <small>no longer saved</small>`; }
     default: return esc(e.kind);
   }
 }
@@ -1094,7 +1172,7 @@ function drawReport(hint) {
     <div class="report-head ${look?.rgb ? "styled" : ""} ${look?.img ? "has-art" : ""}" style="${mapVars(look)}">
       <a class="btn ghost" href="#/">← Games</a>
       <div><h1>${modeLabel(s)}</h1>
-        <div class="sub">${resultBadge(s, view.live)} &nbsp;${w.day}, ${w.time} · ${s.matches.length} round${s.matches.length === 1 ? "" : "s"}${s.ended_ms ? " · " + clock(s.ended_ms - s.started_ms) : ""}</div></div>
+        <div class="sub">${resultBadge(s, view.live)} ${seedChip(s.ranked?.seed, s.ranked?.teams)} &nbsp;${w.day}, ${w.time} · ${s.matches.length} round${s.matches.length === 1 ? "" : "s"}${s.ended_ms ? " · " + clock(s.ended_ms - s.started_ms) : ""}</div></div>
       <div class="totals">
         ${s.ranked && !view.live ? `<button class="rs-edit" id="rs-edit" title="Edit RS">${rsHtml(s.ranked, true) || `<div class="total rs"><b>?</b><small>RS</small></div>`}</button>` : rsHtml(s.ranked, true)}
         <div class="total e"><b data-tick="h-e">${t.elims}</b><small>Elims</small></div>
@@ -1109,7 +1187,7 @@ function drawReport(hint) {
       <button class="tab ${tab === "replay" ? "active" : ""}" data-tab="replay">Replay</button>
       <button class="tab ${tab === "stats" ? "active" : ""}" data-tab="stats">Stats</button>
       <span class="tab-ind"></span>
-      ${!view.live && view.chunks.some((c) => c.exists) ? `<button class="btn small export-btn" id="export-btn" data-id="${esc(s.id)}">${exportLabel(s.id)}</button>` : ""}
+      ${!view.live ? `<span class="export-grp"><button class="btn small ghost" id="copy-summary">Copy summary</button><button class="btn small ghost" id="save-image">Save image</button>${view.chunks.some((c) => c.exists) ? `<button class="btn small export-btn" id="export-btn" data-id="${esc(s.id)}">${exportLabel(s.id)}</button>` : ""}</span>` : ""}
     </div>
     <div id="tab-body"></div>
   </div>`;
@@ -1130,6 +1208,23 @@ function drawReport(hint) {
     exp.textContent = exportLabel(s.id); exp.disabled = true;
     try { await invoke("export_game", { id: s.id }); }
     catch (e) { state.exporting = null; exp.textContent = exportLabel(s.id); exp.disabled = false; toast(esc(e)); }
+  };
+  const copy = $("#copy-summary");
+  if (copy) copy.onclick = async () => {
+    try { await copyText(ReportExport.summaryText(s)); toast("Copied."); }
+    catch { toast("Couldn't copy the summary."); }
+  };
+  const img = $("#save-image");
+  if (img) img.onclick = async () => {
+    if (img.disabled) return;
+    img.disabled = true;
+    try {
+      const blob = await ReportExport.drawReportPng(s);
+      const path = await invoke("save_report_png", new Uint8Array(await blob.arrayBuffer()), { headers: { "x-session-id": s.id } });
+      toast(`Image saved. <button class="btn small primary" id="export-show">Show in folder</button>`, 15000);
+      const b = $("#export-show"); if (b) b.onclick = () => invoke("reveal_file", { path });
+    } catch (e) { toast(`Couldn't save the image: ${esc(e)}`, 10000); }
+    img.disabled = false;
   };
   if (tab === "replay") drawReplay(keep, hint); else drawStats();
   if (s.ranked && !view.live) wireRsEditor(s);
@@ -1370,6 +1465,11 @@ function drawReplay(keep = null, hint = null) {
           parts.push(`<div class="mk ti ${e.kind} me ${e.status}" ${dp} style="left:${pct(e.t_ms)}%;color:${teamRgb(e.team)}" data-t="${e.t_ms}" title="${tip}"></div>`);
         } else if (e.kind === "bookmark") {
           parts.push(`<div class="mk bookmark" style="left:${pct(e.t_ms)}%" data-t="${e.t_ms}" title="${tip}"></div>`);
+        } else if (e.kind === "clip") {
+          // The span the clip holds, and its marker at the key press; clicking jumps to the clip's start.
+          const c = clipFor(e), from = e.range_start_ms ?? e.t_ms;
+          parts.push(`<div class="clipband" style="left:${pct(from)}%;width:${Math.max(0.4, pct(e.t_ms) - pct(from))}%"></div>`);
+          parts.push(`<div class="mk clip" data-clip="${esc(e.detail || "")}" style="left:${pct(e.t_ms)}%" data-t="${from}" title="${clock(from - origin)} Clip${c ? ": " + esc(c.name) : " (no longer saved)"}. Click to jump here; double-click to open it">${ICON.clip}</div>`);
         }
       } else if (it.type === "kill") {
         const k = it.k;
@@ -1417,7 +1517,8 @@ function drawReplay(keep = null, hint = null) {
   const tAt = (ev) => { const rc = tl.getBoundingClientRect(); return a + ((ev.clientX - rc.left) / rc.width) * span; };
   tl.onmousemove = (ev) => { const h = $("#hov"); h.hidden = false; h.style.left = ((ev.clientX - tl.getBoundingClientRect().left)) + "px"; h.textContent = clock(tAt(ev) - origin); };
   tl.onmouseleave = () => ($("#hov").hidden = true);
-  tl.onclick = (ev) => { const mk = ev.target.closest(".mk"); footage.seek(mk ? Number(mk.dataset.t) - LEAD() : tAt(ev)); };
+  tl.onclick = (ev) => { const mk = ev.target.closest(".mk"); footage.seek(mk ? Number(mk.dataset.t) - (mk.dataset.clip != null ? 0 : LEAD()) : tAt(ev)); };
+  tl.ondblclick = (ev) => { const mk = ev.target.closest(".mk.clip"); if (mk && clipFor({ detail: mk.dataset.clip })) location.hash = "#/clips?open=" + encodeURIComponent(mk.dataset.clip); };
 
   function updatePlayhead(abs) {
     if (abs == null || !$("#head")) return;
@@ -1461,6 +1562,7 @@ function drawReplay(keep = null, hint = null) {
           if (!e.team) whoBtn = `<button class="who-btn" data-who="1" title="Who was it?">${ICON.pencil}</button>`;
           else acts = `<button class="icon-btn pen" data-who="1" title="Change who it was">${ICON.pencil}</button>` + acts;
         }
+        if (e.kind === "clip") acts = (clipFor(e) ? `<button class="btn small ghost" data-clip="${esc(e.detail || "")}" title="Open this clip in Clips">Open clip</button>` : "");
         cls += " " + e.status;
         title = `Detected via ${srcLabel[e.source] || e.source}, ${(e.confidence * 100).toFixed(0)}% confidence`;
       }
@@ -1474,6 +1576,8 @@ function drawReplay(keep = null, hint = null) {
       row.onclick = async (ev) => {
         const who = ev.target.closest("[data-who]");
         if (who) { ev.stopPropagation(); openWho(row, list[Number(row.dataset.i)]); return; }
+        const clip = ev.target.closest("[data-clip]");
+        if (clip) { ev.stopPropagation(); location.hash = "#/clips?open=" + encodeURIComponent(clip.dataset.clip); return; }
         const act = ev.target.closest("[data-act]");
         if (act) {
           ev.stopPropagation();
@@ -1483,8 +1587,8 @@ function drawReplay(keep = null, hint = null) {
           return;
         }
         const it = list[Number(row.dataset.i)];
-        const t = it.type === "mine" && it.status === "inferred" && it.range_start_ms ? it.range_start_ms : it.t_ms;
-        footage.seek(t - LEAD(), true);
+        const t = it.type === "mine" && (it.status === "inferred" || it.kind === "clip") && it.range_start_ms ? it.range_start_ms : it.t_ms;
+        footage.seek(it.type === "mine" && it.kind === "clip" ? t : t - LEAD(), true);
       };
     });
   }
@@ -1709,7 +1813,7 @@ function drawReplay(keep = null, hint = null) {
     if (hint === "round" && (t == null || t < a || t > b)) footage.seek(origin - 5000, !video.paused);
     else if (t != null) updatePlayhead(t);
   } else if (view.chunks.some((c) => c.exists)) footage.seek(origin - 5000, false);
-  else gap.hidden = false, gap.textContent = view.session.footage_deleted ? "Footage for this game was removed to stay under the storage limit. Stats are still here." : "No footage was recorded for this game.";
+  else gap.hidden = false, gap.textContent = view.session.footage_deleted ? "Footage for this game was removed. Stats are still here." : "No footage was recorded for this game.";
 }
 
 function lobbyPanel(s) {
@@ -1732,6 +1836,24 @@ function lobbyPanel(s) {
   }).join("");
   if (!blocks) return "";
   return `<div class="panel"><h2>Lobby</h2>${blocks}</div>`;
+}
+
+// The whole team's tournament stats (the game's TEAM PERFORMANCE tab, or the
+// scoreboards when that was never opened): your row bold, the team's best in
+// each stat in gold, a total row. Career figures are in the name's tooltip.
+function teamPanel(s) {
+  const T = ReportExport.model(s).team;
+  if (!T) return "";
+  const n = (v) => (v == null ? "—" : fmt(v));
+  const cells = (st, best) => ReportExport.TEAM_COLS.map(([, k]) => `<td class="${best?.has(k) ? "best" : ""}">${n(st[k])}</td>`).join("");
+  const rows = T.rows.map((r) => {
+    const c = r.career, tip = [r.level != null ? `Level ${r.level}` : "", c.wins != null ? `${fmt(c.wins)} wins` : "", c.elims != null ? `${fmt(c.elims)} eliminations` : "", c.revives != null ? `${fmt(c.revives)} revives` : ""].filter(Boolean);
+    const sub = [r.tag, r.level != null ? `Lv ${r.level}` : ""].filter(Boolean).join(" · ");
+    return `<tr class="${r.own ? "own" : ""}"><td title="${esc(tip.length > 1 ? tip[0] + " · career: " + tip.slice(1).join(", ") : tip.join(""))}">${esc(r.name)}${sub ? `<small>${esc(sub)}</small>` : ""}</td>${cells(r.stats, r.best)}</tr>`;
+  }).join("");
+  return `<div class="panel"><h2>Team${T.scoreboard ? ` <span class="note">from scoreboard</span>` : ""}</h2>
+    <table class="stats team"><thead><tr><th>Player</th>${ReportExport.TEAM_COLS.map(([h]) => `<th>${h}</th>`).join("")}</tr></thead>
+    <tbody>${rows}<tr class="total"><td>Team total</td>${cells(T.total)}</tr></tbody></table></div>`;
 }
 
 function drawStats() {
@@ -1766,6 +1888,8 @@ function drawStats() {
       ${s.matches.map((m) => `<div style="margin-bottom:12px"><div class="row note"><b style="color:var(--text)">${esc(m.label)}</b><span class="spacer"></span><span>${clock(0)}</span>–<span>${m.ended_ms ? clock(m.ended_ms - m.started_ms) : "…"}</span></div>${mini(m)}</div>`).join("")}
       <div class="legend"><span><i style="background:var(--elim)"></i>Elim (top)</span><span><i style="background:var(--death)"></i>Death (bottom)</span><span><i style="background:var(--inferred)"></i>Missed by detection</span></div>
     </div>
+    ${teamPanel(s)}
+    ${seedPanel(s)}
     ${lobbyPanel(s)}
     <div class="panel"><h2>How these numbers were worked out</h2>
       ${s.notes?.length ? `<ul class="note">${s.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
@@ -1955,9 +2079,109 @@ const SET_ICONS = {
   check: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`,
 };
 
+// The clip key in Settings (Linux, Hyprland): the app writes a bind file and
+// reloads Hyprland (linux/hotkey.rs). `save` stores the setting afterwards.
+let clipFbFlush = null; // set while a typed fallback waits to apply
+async function clipKeyUi(save) {
+  const ctl = $("#hk-ctl"), fbRow = $(".hk-fb"), fb = $("#f-clipfb");
+  fbRow.hidden = true;
+  let st;
+  try { st = await invoke("hotkey_status"); } catch (e) { ctl.textContent = String(e); return; }
+  if (!document.body.contains(ctl)) return;
+  const note = (html) => { ctl.innerHTML = `<span class="hk-note">${html}</span>`; };
+  if (!st.hyprland) return note(`Not running under Hyprland. Bind <code class="bind-line">finals-replay-clip</code> to a key in your compositor instead.`);
+  if (!st.lua_config) return note(`This needs a Lua Hyprland config (hyprland.lua). Bind <code class="bind-line">finals-replay-clip</code> to a key yourself.`);
+  fbRow.hidden = false;
+  const cur = () => state.settings.clip_key || "F8";
+
+  // Warns when another binding has the key, then writes and reloads.
+  async function apply(key, fallback, installLoader) {
+    if (installLoader || key !== cur()) {
+      let other = null;
+      try { other = await invoke("hotkey_conflict", { key }); } catch { /* hyprctl missing: applying reports it */ }
+      if (other) {
+        const pick = await askChoice({ title: "That key is already bound", body: `${key} already runs "${other}" in Hyprland. If you continue, both run when you press it.`, choices: [{ id: "go", label: "Use it anyway", primary: true }] });
+        if (!pick) return false;
+      }
+    }
+    try { await invoke("hotkey_apply", { key, fallback, installLoader }); }
+    catch (e) { apply.err = String(e); toast(`Hyprland reported a problem, so nothing was changed: ${esc(e)}`, 15000); return false; }
+    state.settings = { ...state.settings, clip_key: key, clip_fallback: fallback };
+    await save();
+    st.loader = true;
+    draw();
+    toast(`Clip key is ${esc(key)}`);
+    return true;
+  }
+
+  // Resolves to the next combination pressed, or null on Esc or when the page goes.
+  const capture = () => new Promise((resolve) => {
+    note("Press the new key combination (Esc cancels)");
+    let finished = false;
+    const finish = (v) => { if (finished) return; finished = true; document.removeEventListener("keydown", onKey, true); resolve(v); };
+    const onKey = async (e) => {
+      e.preventDefault(); e.stopPropagation();
+      if (!document.body.contains(ctl) || e.code === "Escape") return finish(null);
+      try {
+        const k = await invoke("hotkey_from_event", { code: e.code, sup: e.metaKey, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey });
+        if (k) finish(k);
+      } catch (err) { toast(esc(err)); }
+    };
+    document.addEventListener("keydown", onKey, true);
+  });
+
+  function draw() {
+    ctl.innerHTML = `<code class="bind-line">${esc(cur())}</code>${st.loader ? `<button class="btn" id="hk-change">Change</button>` : `<button class="btn primary" id="hk-setup">Set up</button>`}`;
+    const change = $("#hk-change"), setup = $("#hk-setup");
+    if (change) change.onclick = async () => {
+      const key = await capture();
+      if (key) await apply(key, state.settings.clip_fallback || "", false);
+      draw();
+    };
+    if (setup) setup.onclick = async () => {
+      const pick = await askChoice({
+        title: "Set up the clip key",
+        body: `Finals Replay will add one line to the end of ~/.config/hypr/hyprland.lua, after saving a backup next to it (hyprland.lua.bak.<time>). The line loads ~/.config/hypr/finals-replay.lua, a file the app writes, which binds ${cur()} to finals-replay-clip. Nothing else in your Hyprland config is changed. Hyprland reloads, and if it reports an error the change is undone.`,
+        choices: [{ id: "go", label: "Add the line", primary: true }],
+      });
+      if (pick) await apply(cur(), (fb.value || "").trim(), true);
+    };
+  }
+  draw();
+  // Applies on a pause in typing (reloading Hyprland is not free), on Enter and
+  // on blur. `last` is the value already applied or in flight, so the same
+  // text never applies twice; runs are queued so two never overlap.
+  const stat = document.createElement("span");
+  stat.className = "hk-note";
+  stat.style.marginLeft = "10px";
+  fb.after(stat);
+  let last = state.settings.clip_fallback || "", timer = null, queue = Promise.resolve(), gone;
+  const say = (text, ms) => { stat.textContent = text; clearTimeout(gone); if (ms) gone = setTimeout(() => { stat.textContent = ""; }, ms); };
+  const commit = () => {
+    clearTimeout(timer); timer = null; clipFbFlush = null;
+    const v = fb.value.trim();
+    if (v === last) return queue;
+    const before = last;
+    last = v;
+    return queue = queue.then(async () => {
+      let ok;
+      if (!st.loader) { state.settings = { ...state.settings, clip_fallback: v }; await save(); ok = true; }
+      else ok = await apply(cur(), v, false);
+      if (ok) return say("Saved", 2000);
+      last = before;
+      say(apply.err || "Not saved");
+      // Leave the text alone if the user has gone on typing.
+      if (fb.value.trim() === v) fb.value = before;
+    });
+  };
+  fb.oninput = () => { clearTimeout(timer); say(""); clipFbFlush = commit; timer = setTimeout(commit, 800); };
+  fb.onkeydown = (e) => { if (e.key === "Enter") commit(); };
+  fb.onblur = commit;
+  fb.onchange = null;
+}
+
 async function renderSettings() {
   const s = (state.settings = await invoke("get_settings"));
-  const cup = document.querySelector("#kofi svg")?.outerHTML || "";
   const sw = (id, on, label) => `<label class="switch"><input type="checkbox" id="${id}" ${on ? "checked" : ""} aria-label="${esc(label)}"/></label>`;
   const row = (k, c, cls = "") => `<div class="srow ${cls}">${k}<div class="c">${c}</div></div>`;
   const key = (label, sub, forId) => `<${forId ? `label for="${forId}"` : "span"} class="k">${label}${sub ? `<small>${sub}</small>` : ""}</${forId ? "label" : "span"}>`;
@@ -1993,9 +2217,15 @@ async function renderSettings() {
       ${row(key("Diagnostics captures", "Screenshots and text-recognition logs"), sw("f-diag", s.diagnostics, "Diagnostics captures"))}
     </div>`),
     sec("app", "05", "App", `<div class="slist">
-      ${row(key("Start with Windows", "In the tray"), sw("f-startup", s.start_with_windows, "Start with Windows"))}
+      ${row(key(onLinux() ? "Start on login" : "Start with Windows", "In the tray"), sw("f-startup", s.start_with_windows, onLinux() ? "Start on login" : "Start with Windows"))}
       ${row(key("Close to tray", "Keeps recording; reopens on your last game"), sw("f-tray", s.close_to_tray, "Close to tray"))}
-      ${row(`<span class="k">Check for updates<small id="f-version"></small></span>`, `<button class="btn small ghost" id="check-update">Check now</button>${sw("f-updates", s.check_updates !== false, "Check for updates")}`)}
+      ${onLinux() ? row(key("Clip length", "Counted back from the key press; it starts at the keyframe before that", "f-clip"), `<input id="f-clip" class="num-in" type="number" min="10" max="120" step="5" value="${s.clip_seconds ?? 30}"/><span class="unit">s</span>`) : ""}
+      ${onLinux() ? row(key("Clip key", "Also marks the match timeline. Works while the game has focus"), `<span class="hk" id="hk-ctl"></span>`) : ""}
+      ${onLinux() ? row(key("Clip fallback", "When no match is being recorded, run:", "f-clipfb"), `<input id="f-clipfb" type="text" data-nosave placeholder="e.g. clip-save" value="${esc(s.clip_fallback || "")}" style="width:220px"/>`, "hk-fb") : ""}
+      ${row(`<span class="k">About<small>Based on Finals Replay by QuentinSoftpaw</small></span>`, "")}
+      ${onLinux()
+        ? row(`<span class="k">Version<small id="f-version"></small></span>`, "")
+        : row(`<span class="k">Check for updates<small id="f-version"></small></span>`, `<button class="btn small ghost" id="check-update">Check now</button>${sw("f-updates", s.check_updates !== false, "Check for updates")}`)}
     </div>`),
     sec("adv", "06", "Advanced", `<button class="disc" id="adv-disc" aria-expanded="false" aria-controls="adv">${SET_ICONS.chev}<span id="adv-l">Show</span></button>
       <div class="slist" id="adv" hidden>
@@ -2006,7 +2236,7 @@ async function renderSettings() {
         ${row(key("Overhead", "About 11 min in game"), `<button class="btn" id="run-overhead">Measure overhead</button>`)}
       </div>`),
   ];
-  setPage(`<div class="page sc"><div class="sc-head"><h1>Settings</h1><button class="kofi" id="kofi-full">${cup}<span>Support me on Ko-fi!</span></button></div>
+  setPage(`<div class="page sc"><div class="sc-head"><h1>Settings</h1></div>
     <nav class="sidx" aria-label="Settings sections"><div class="sidx-in" id="sidx">${[["rec", "Recording"], ["audio", "Audio"], ["storage", "Storage"], ["reports", "Reports"], ["app", "App"], ["adv", "Advanced"]].map(([id, l], i) => `<a href="#s-${id}" class="${i ? "" : "on"}">${l}</a>`).join("")}<span class="ind" id="sidx-ind"></span></div><span class="saved-tag" id="saved" role="status"></span></nav>
     ${sections.join("")}</div>`);
 
@@ -2016,7 +2246,7 @@ async function renderSettings() {
   const flash = (html, err) => { savedTag.innerHTML = html; savedTag.classList.toggle("err", !!err); savedTag.classList.add("show"); clearTimeout(flash.t); if (!err) flash.t = setTimeout(() => savedTag.classList.remove("show"), 1600); };
   const collect = () => {
     const dev = $("#f-mic-dev");
-    return { ...state.settings, player_name: $("#f-name").value.trim(), quality, storage_cap_gb: Number($("#f-cap").value) || 40, recordings_dir: $("#f-dir").value.trim(), record_audio: $("#f-audio").checked, record_mic: $("#f-mic").checked, mic_device: dev.value, mic_device_name: dev.value ? dev.selectedOptions[0]?.textContent || "" : "", mic_volume: Number($("#f-mic-vol").value), diagnostics: $("#f-diag").checked, close_to_tray: $("#f-tray").checked, start_with_windows: $("#f-startup").checked, check_updates: $("#f-updates").checked, top500: $("#f-top500").checked, lead_in_s: Math.max(0, Math.min(30, Number($("#f-lead").value) || 0)), game_process: $("#f-proc").value.trim() || "Discovery*.exe", chunk_seconds: Number($("#f-chunk").value) || 120, capture_engine: engine, record_filter: recordFilter, record_modes: $$("#f-modes input:checked").map((i) => i.value) };
+    return { ...state.settings, player_name: $("#f-name").value.trim(), quality, storage_cap_gb: Number($("#f-cap").value) || 40, recordings_dir: $("#f-dir").value.trim(), record_audio: $("#f-audio").checked, record_mic: $("#f-mic").checked, mic_device: dev.value, mic_device_name: dev.value ? dev.selectedOptions[0]?.textContent || "" : "", mic_volume: Number($("#f-mic-vol").value), diagnostics: $("#f-diag").checked, close_to_tray: $("#f-tray").checked, start_with_windows: $("#f-startup").checked, check_updates: $("#f-updates") ? $("#f-updates").checked : state.settings.check_updates, top500: $("#f-top500").checked, lead_in_s: Math.max(0, Math.min(30, Number($("#f-lead").value) || 0)), game_process: $("#f-proc").value.trim() || "Discovery*.exe", chunk_seconds: Number($("#f-chunk").value) || 120, clip_seconds: $("#f-clip") ? Math.max(10, Math.min(120, Number($("#f-clip").value) || 30)) : (state.settings.clip_seconds ?? 30), capture_engine: engine, record_filter: recordFilter, record_modes: $$("#f-modes input:checked").map((i) => i.value) };
   };
   // Saves run one at a time, the latest form winning.
   let saving = null, again = false;
@@ -2034,7 +2264,8 @@ async function renderSettings() {
     await saving; saving = null;
   };
   const page = $(".sc");
-  page.addEventListener("change", (e) => { if (e.target.matches("input, select") && !e.target.closest(".qlist")) save(); });
+  page.addEventListener("change", (e) => { if (e.target.matches("input, select") && !e.target.closest(".qlist, [data-nosave]")) save(); });
+  if (onLinux()) clipKeyUi(save);
 
   // Section index: follows the scroll; clicking jumps.
   const main = document.querySelector("main"), links = $$("#sidx a"), secs = links.map((a) => $(a.getAttribute("href")));
@@ -2155,9 +2386,8 @@ async function renderSettings() {
     try { await invoke("start_overhead_test"); toast("Measuring overhead for the next 11 minutes."); } catch (err) { toast(esc(err)); }
   };
 
-  $("#kofi-full").onclick = () => invoke("open_support").catch(() => {});
   invoke("app_version").then((v) => { if (v && $("#f-version")) $("#f-version").textContent = `Version ${v}`; }).catch(() => {});
-  $("#check-update").onclick = async (e) => {
+  if ($("#check-update")) $("#check-update").onclick = async (e) => {
     const b = e.currentTarget; b.disabled = true;
     try { const u = await invoke("check_update"); setUpdate(u); if (u) showUpdate(); else toast("Finals Replay is up to date."); }
     catch (err) { toast(esc(err)); }
@@ -2232,7 +2462,7 @@ function showSetup() {
       <label class="k" for="su-cap">Storage limit</label>
       <div><div class="row"><input id="su-cap" type="number" min="2" step="5" value="${s.storage_cap_gb ?? 40}" style="width:110px"/><span class="sub">GB</span><span class="sub" id="su-est"></span></div></div>
       <label class="k">Startup</label>
-      <div><label class="switch"><input type="checkbox" id="su-startup" ${s.start_with_windows !== false ? "checked" : ""}/> <span>Start with Windows, in the tray</span></label></div>
+      <div><label class="switch"><input type="checkbox" id="su-startup" ${s.start_with_windows !== false ? "checked" : ""}/> <span>${onLinux() ? "Start on login, in the tray" : "Start with Windows, in the tray"}</span></label></div>
     </div>
     <div class="row setup-actions"><button class="btn ghost" id="su-skip">Skip</button><span class="spacer"></span><button class="btn primary" id="su-done">Done</button></div>
   </div>`;
@@ -2265,16 +2495,137 @@ function showSetup() {
   setTimeout(() => $("#su-name").focus(), 50);
 }
 
+
+// ------------------------------------------------------------- clips
+// Clips saved with the clip key (`finals-replay --clip`), newest first. Each is
+// its own video file; the list comes from the app, which keeps the files.
+async function loadClips() {
+  try { state.clips = await invoke("list_clips"); state.clipsError = null; }
+  catch (e) {
+    // Not "No clips yet": the list didn't load, and the page says so.
+    console.error("list_clips failed:", e);
+    state.clips = state.clips || [];
+    state.clipsError = String(e);
+    toast(`Couldn't load clips: ${esc(e)}`);
+  }
+  if (!state.sessions) { try { state.sessions = await invoke("list_sessions"); } catch { state.sessions = []; } }
+}
+async function renderClips(open = null) {
+  setPage(`<div class="page stack">
+    <div class="row" style="margin-bottom:2px"><h2 style="margin:0">Clips</h2><span class="note" id="clips-note"></span><span class="spacer"></span><button class="btn small ghost" id="clips-folder">Open folder</button></div>
+    <div id="clips-list"><div class="empty">${state.clips ? "" : "Loading…"}</div></div>
+  </div>`);
+  $("#clips-folder").onclick = async () => { const f = state.clips?.[0]?.path; try { await invoke(f ? "reveal_file" : "open_path", { path: f || (state.settings?.recordings_dir || "") + "/clips" }); } catch (e) { toast(esc(e)); } };
+  if (state.clips) paintClips(open);
+  await loadClips();
+  paintClips(open);
+}
+function clipMeta(c) {
+  const w = when(c.press_ms);
+  const bits = [c.mode, c.map, c.round].filter(Boolean).map(esc);
+  return `${bits.length ? bits.join(" · ") + " · " : ""}${w.day}, ${w.time}`;
+}
+function paintClips(open = null) {
+  const el = $("#clips-list"); if (!el) return;
+  const list = state.clips || [];
+  const total = list.reduce((a, c) => a + (c.size_bytes || 0), 0);
+  $("#clips-note").textContent = state.clipsError ? `Couldn't load clips: ${state.clipsError}` : list.length ? `${list.length} clip${list.length === 1 ? "" : "s"} · ${gb(total)}` : "";
+  if (state.clipsError && !list.length) {
+    el.innerHTML = `<div class="empty">Couldn't load clips: ${esc(state.clipsError)}</div>`;
+    return;
+  }
+  if (!list.length) {
+    el.innerHTML = `<div class="empty">No clips yet. While a match is being recorded, press your clip key to keep the last ${state.settings?.clip_seconds ?? 30} seconds. The key is set up in Settings.</div>`;
+    return;
+  }
+  const games = new Set((state.sessions || []).map((x) => x.id));
+  el.innerHTML = `<div class="clips">${list.map((c) => {
+    const game = c.session_id && games.has(c.session_id);
+    return `<div class="clip" data-id="${esc(c.id)}">
+      <div class="clip-pic" title="Play">${c.thumb_path ? `<img src="${esc(fileSrc(c.thumb_path))}" alt="" />` : `<span class="clip-none"></span>`}<span class="clip-len">${clock(c.duration_ms)}</span><span class="clip-go">${ICON.play}</span></div>
+      <div class="clip-body">
+        <div class="clip-name" title="Click to rename">${esc(c.name)}</div>
+        <div class="clip-meta">${clipMeta(c)}${c.size_bytes ? ` · ${gb(c.size_bytes)}` : ""}</div>
+        <div class="clip-acts">
+          ${game ? `<a class="btn small ghost" href="#/game/${encodeURIComponent(c.session_id)}?t=${Math.max(0, c.start_ms)}">Open game</a>` : ""}
+          <button class="btn small ghost" data-a="rename">Rename</button>
+          <button class="btn small ghost" data-a="export" title="Copy into your exports folder">Export</button>
+          <button class="btn small ghost" data-a="show">Show in folder</button>
+          <span class="spacer"></span>
+          <button class="btn small ghost danger" data-a="delete">Delete</button>
+        </div>
+      </div></div>`;
+  }).join("")}</div>`;
+  const find = (card) => state.clips.find((c) => c.id === card.dataset.id);
+  const play = (card) => {
+    const c = find(card), pic = $(".clip-pic", card);
+    if (!c || pic.querySelector("video")) return;
+    pic.innerHTML = `<video controls autoplay preload="metadata" src="${esc(fileSrc(c.path))}"></video>`;
+    pic.classList.add("playing");
+    const v = pic.querySelector("video");
+    v.onerror = () => { pic.classList.remove("playing"); pic.innerHTML = `<span class="clip-none"></span><span class="clip-len">Can't play this clip</span>`; };
+  };
+  const rename = (card) => {
+    const c = find(card), nm = $(".clip-name", card);
+    if (!c || nm.querySelector("input")) return;
+    nm.innerHTML = `<input type="text" class="clip-edit" maxlength="120" value="${esc(c.name)}" />`;
+    const inp = nm.querySelector("input"); inp.focus(); inp.select();
+    let done = false;
+    const finish = async (save) => {
+      if (done) return; done = true;
+      const v = inp.value.trim();
+      if (save && v && v !== c.name) {
+        try { Object.assign(c, await invoke("rename_clip", { id: c.id, name: v })); } catch (e) { toast(esc(e)); }
+      }
+      paintClips();
+    };
+    inp.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") finish(true); else if (e.key === "Escape") finish(false); };
+    inp.onblur = () => finish(true);
+  };
+  $$(".clip", el).forEach((card) => {
+    $(".clip-pic", card).onclick = () => play(card);
+    $(".clip-name", card).onclick = () => rename(card);
+    $$("[data-a]", card).forEach((b) => b.onclick = async () => {
+      const c = find(card); if (!c) return;
+      switch (b.dataset.a) {
+        case "rename": rename(card); break;
+        case "show": try { await invoke("reveal_file", { path: c.path }); } catch (e) { toast(esc(e)); } break;
+        case "export": {
+          b.disabled = true;
+          try {
+            const path = await invoke("export_clip", { id: c.id });
+            toast(`Clip copied to your exports folder. <button class="btn small primary" id="clip-show">Show in folder</button>`, 12000);
+            const sb = $("#clip-show"); if (sb) sb.onclick = () => invoke("reveal_file", { path });
+          } catch (e) { toast(`Couldn't export the clip: ${esc(e)}`, 10000); }
+          b.disabled = false; break;
+        }
+        case "delete": {
+          const pick = await askChoice({ title: "Delete this clip?", body: `"${c.name}" is deleted from your disk. The game's footage and report are not affected. This can't be undone.`, choices: [{ id: "delete", label: "Delete clip", primary: true }] });
+          if (pick !== "delete") break;
+          try { await invoke("delete_clip", { id: c.id }); } catch (e) { toast(esc(e)); }
+          await loadClips(); paintClips(); break;
+        }
+      }
+    });
+  });
+  if (open) {
+    const card = $$(".clip", el).find((x) => x.dataset.id === open);
+    if (card) { card.scrollIntoView({ block: "center" }); card.classList.add("flash-in"); play(card); }
+  }
+}
+
 // ------------------------------------------------------------- boot
 
 async function boot() {
+  try { const i = await invoke("app_info"); platform.os = i.os; platform.mediaBase = i.media_base; } catch {}
   try { state.settings = await invoke("get_settings"); } catch {}
   try { state.status = await invoke("get_status"); } catch {}
   renderPill();
+  if (onLinux()) $("#nav-clips").hidden = false;
   route();
   if (state.settings && state.settings.setup_done === false) showSetup();
   invoke("take_open_game").then((id) => { if (id) location.hash = `#/game/${encodeURIComponent(id)}`; }).catch(() => {});
-  invoke("get_update").then(setUpdate).catch(() => {});
+  if (!onLinux()) invoke("get_update").then(setUpdate).catch(() => {});
   listen("update-available", (e) => setUpdate(e.payload));
   listen("update-progress", (e) => { if (state.updateP == null) return; state.updateP = e.payload; renderUpdateBtn(); showUpdate.refresh?.(); });
   // While tucked away in the tray, keep the status but draw nothing.
@@ -2292,6 +2643,19 @@ async function boot() {
       toast(`Video saved. <button class="btn small primary" id="export-show">Show in folder</button>`, 15000);
       const b = $("#export-show"); if (b) b.onclick = () => invoke("reveal_file", { path: ev.path });
     } else if (ev.error) toast(`Couldn't export the video: ${esc(ev.error)}`, 10000);
+  });
+  // A clip was saved (the key was pressed while recording): the list, and the
+  // open report's marker for it, catch up.
+  listen("clips-changed", async () => {
+    await loadClips();
+    if ($("#clips-list")) paintClips();
+    const r = state.report;
+    if (r && location.hash.startsWith("#/game/")) {
+      let v; try { v = await invoke("get_session", { id: r.view.session.id }); } catch { return; }
+      const t = footage?.abs(); const playing = footage && !footage.v.paused;
+      r.view = v;
+      if (!drawReport("edit") && t != null) footage.seek(t, playing);
+    }
   });
   listen("session-saved", (e) => {
     const id = e.payload;
@@ -2324,13 +2688,17 @@ var MockBackend = (() => {
     schema: 1, id: "2026-11-26_11-00-00", started_ms: s0, ended_ms: s0 + 26 * 60e3, mode: "Ranked", tournament: true, result: "out", player_name: "Ranger", footage_deleted: false, notes: [], next_event_id: 20,
     matches: [
       { index: 1, label: "Round 1", started_ms: s0, ended_ms: s0 + 12 * 60e3, end_kind: "advance", events: [mkEv(1, s0 + 60e3, "elim", "confirmed", "VICTIM99"), mkEv(2, s0 + 150e3, "death", "confirmed", "BADGUY", "merged"), mkEv(3, s0 + 300e3, "elim", "inferred", "Missed", "scoreboard", { range_start_ms: s0 + 200e3 }), mkEv(4, s0 + 420e3, "elim", "disputed", "GHOST", "popup"), mkEv(5, s0 + 500e3, "assist", "unverified", null, "popup")], scoreboards: [], stats: st(4, 1, 2, 1, true, 18500) },
-      { index: 2, label: "Round 2", started_ms: s0 + 13 * 60e3, ended_ms: s0 + 26 * 60e3, end_kind: "out", events: [mkEv(6, s0 + 14 * 60e3, "elim", "unverified", "SOMEONE"), mkEv(7, s0 + 20 * 60e3, "death", "unverified", null, "death_screen"), mkEv(8, s0 + 21 * 60e3, "bookmark", "confirmed", "Manual bookmark", "manual")], scoreboards: [], stats: st(1, 1, 0, 0, false, null) },
+      { index: 2, label: "Round 2", started_ms: s0 + 13 * 60e3, ended_ms: s0 + 26 * 60e3, end_kind: "out", events: [mkEv(6, s0 + 14 * 60e3, "elim", "unverified", "SOMEONE"), mkEv(7, s0 + 20 * 60e3, "death", "unverified", null, "death_screen"), mkEv(8, s0 + 21 * 60e3, "bookmark", "confirmed", "Manual bookmark", "manual"), mkEv(9, s0 + 23 * 60e3, "clip", "confirmed", "c1", "manual", { range_start_ms: s0 + 23 * 60e3 - 30e3, user_locked: true, confidence: 1 }), mkEv(10, s0 + 25 * 60e3, "clip", "confirmed", "gone", "manual", { range_start_ms: s0 + 25 * 60e3 - 30e3, user_locked: true, confidence: 1 })], scoreboards: [], stats: st(1, 1, 0, 0, false, null) },
     ],
     chunks: [], totals: st(5, 2, 2, 1, true, 18500),
   };
   const rk = (placement, perf, table = [1200, 800, -100, -400], before = 21000) => ({ table, placement, base: table[placement - 1], perf_bonus: perf, total: table[placement - 1] + (perf || 0), rs_before: before, rs_after: perf == null ? null : before + table[placement - 1] + perf });
   const mockStart = Number(new URLSearchParams(location.search).get("rs")) || 27300;
   session.ranked = rk(2, 45, undefined, mockStart);
+  // Seeds as the final tab shows them: four read, four worked out from RS.
+  Object.assign(session.ranked, { seed: 2, teams: 8, team_seeds: [
+    { name: "The Overdogs", seed: 1, rs: 110676 }, { name: "The Socialites", seed: 2, rs: 105135 }, { name: "The Mighty", seed: 3, rs: 102882 }, { name: "The Live Wires", seed: 4, rs: 102768 },
+    { name: "The Boundless", seed: 5, rs: 101346, inferred: true }, { name: "The Tough Shells", seed: 6, rs: 94865, inferred: true }, { name: "The Steamrollers", seed: 7, rs: 94247, inferred: true }, { name: "The Big Splash", seed: 8, rs: 93821, inferred: true }] });
   // A run of earlier ranked games for the dashboard graph.
   const history = [];
   { let v = mockStart - 2600; const seq = [2, 3, 1, 4, 2, 2, 3, 1, 2, 4, 3, 2, 1, 3, 2, 2, 4, 1];
@@ -2345,14 +2713,35 @@ var MockBackend = (() => {
     { id: "2026-11-26_09-30-00", started_ms: s0 - 2 * 3600e3, ended_ms: s0 - 2 * 3600e3 + 31 * 60e3, mode: "Ranked", tournament: true, result: "victory", matches: 3, totals: st(14, 6, 5, 3, true, 41000), footage_deleted: false, footage_bytes: 9.1e8, ranked: rk(1, 120), map: "Kyoto 1568" },
     { id: "2026-11-26_08-50-00", started_ms: s0 - 3 * 3600e3, ended_ms: s0 - 3 * 3600e3 + 18 * 60e3, mode: "Ranked", tournament: true, result: "out", matches: 2, totals: st(6, 7, 1, 0, true, 9000), footage_deleted: false, footage_bytes: 5.2e8, ranked: rk(3, null), map: "Seoul" },
     { id: "2026-11-25_20-00-00", started_ms: now - 30 * 3600e3, ended_ms: now - 30 * 3600e3 + 14 * 60e3, mode: "Quick Cash", tournament: false, result: "victory", matches: 1, totals: st(9, 3, 4, 2, true, 7000), footage_deleted: true, footage_bytes: 0 }];
+  // Clips (`?os=linux` shows the Clips page in a browser).
+  let clips = [
+    { id: "c1", file: "Ranked - Monaco - Round 2 - a.mp4", name: "Ranked - Monaco - Round 2 - 2026-11-26 11-23-00", session_id: session.id, mode: "Ranked", map: "Monaco", round: "Round 2", start_ms: s0 + 23 * 60e3 - 31e3, end_ms: s0 + 23 * 60e3, press_ms: s0 + 23 * 60e3, duration_ms: 31000, size_bytes: 41e6, thumb: null, path: "/mock/clips/a.mp4", thumb_path: null },
+    { id: "c2", file: "Ace on the roof.mp4", name: "Ace on the roof", session_id: "2026-11-01_10-00-00", mode: "Quick Cash", map: "Seoul", round: null, start_ms: s0 - 86400e3 * 3, end_ms: s0 - 86400e3 * 3 + 30e3, press_ms: s0 - 86400e3 * 3 + 30e3, duration_ms: 30000, size_bytes: 38e6, thumb: null, path: "/mock/clips/b.mp4", thumb_path: null },
+  ];
   let settings = { player_name: "", quality: "low", record_audio: true, record_mic: false, mic_device: "", mic_device_name: "", mic_volume: 100, recordings_dir: "C:\\Users\\you\\Videos\\Finals Replay", storage_cap_gb: 40, game_process: "Discovery*.exe", diagnostics: true, diagnostics_cap_gb: 3, chunk_seconds: 120, close_to_tray: true, start_with_windows: true, check_updates: true, setup_done: !new URLSearchParams(location.search).has("setup") };
   const status = { game_running: true, capturing: true, recording: true, phase: "in_match", errors: [], footage_gb: 3.4, cap_gb: 40, frames_encoded: 1000, perf: { engine: "hardware", frames: 3600, cb_avg_us: 210, cb_max_us: 1900, wait_avg_us: 0, wait_max_us: 0, queue_avg: 0.4, queue_max: 3, duplicated: 0, dropped: 0 }, engine_fallback: false, ocr_ms: 22, ocr_ok: true, player_name_missing: true, diagnostics: true, last_frame_age_ms: 30, profile_warning: null,
-    live: { id: "live", started_ms: now - 9 * 60e3, mode: "World Tour", tournament: true, matches: [{ label: "Round 1", ended: true, stats: st(3, 1, 1, 0, true, 12000) }, { label: "Round 2", ended: false, stats: st(1, 0, 0, 1, false, null) }], totals: st(4, 1, 1, 1, true, 12000), recent: [[now - 60e3, "elim", "VICTIM99"], [now - 200e3, "death", "BADGUY"]] } };
+    live: { id: "live", started_ms: now - 9 * 60e3, mode: "World Tour", tournament: true, matches: [{ label: "Round 1", ended: true, stats: st(3, 1, 1, 0, true, 12000) }, { label: "Round 2", ended: false, stats: st(1, 0, 0, 1, false, null) }], totals: st(4, 1, 1, 1, true, 12000), recent: [[now - 60e3, "elim", "VICTIM99"], [now - 200e3, "death", "BADGUY"]], seed: 2, team_seeds: [{ name: "The Socialites", seed: 2, rs: 105135 }] } };
   return {
     invoke: async (cmd, args) => {
       switch (cmd) {
         case "get_settings": return settings;
+        case "app_info": return { os: new URLSearchParams(location.search).get("os") || "windows", media_base: null };
+        case "list_clips": return clips.map((c) => ({ ...c }));
+        case "rename_clip": { const c = clips.find((x) => x.id === args.id); if (!c) throw "That clip is gone."; c.name = args.name; c.file = args.name + ".mp4"; return { ...c }; }
+        case "delete_clip": clips = clips.filter((x) => x.id !== args.id); return null;
+        case "export_clip": return "/home/you/Videos/Finals Replay/exports/" + (clips.find((x) => x.id === args.id)?.file || "clip.mp4");
+        case "reveal_file": return null;
         case "save_settings": settings = args.settings; status.player_name_missing = !settings.player_name; return settings;
+        case "hotkey_status": return { hyprland: !new URLSearchParams(location.search).has("nohypr"), lua_config: true, loader: new URLSearchParams(location.search).has("loader") };
+        case "hotkey_from_event": {
+          if (/^(Shift|Control|Alt|Meta)/.test(args.code)) return null;
+          const mods = [args.sup && "SUPER", args.shift && "SHIFT", args.ctrl && "CTRL", args.alt && "ALT"].filter(Boolean);
+          const n = /^F\d+$/.test(args.code) ? args.code : args.code.replace(/^(Key|Digit)/, "");
+          if (/^(Key|Digit)/.test(args.code) && !mods.length) throw "A letter or digit needs a modifier (Super, Ctrl, Alt or Shift), or typing would break.";
+          return [...mods, n].join(" + ");
+        }
+        case "hotkey_conflict": return args.key === "F8" ? "Save game clip" : null;
+        case "hotkey_apply": return null;
         case "get_status": return status;
         case "take_open_game": return null;
         case "app_version": return "0.2.0";
@@ -2379,6 +2768,9 @@ var MockBackend = (() => {
           return null;
         }
         case "list_sessions": return summaries;
+        case "save_report_png": return "/home/you/Videos/Finals Replay/exports/report.png";
+        case "delete_footage": { const x = summaries.find((v) => v.id === args.id); if (x) { x.footage_deleted = true; x.footage_deleted_by_user = true; x.footage_bytes = 0; } return null; }
+        case "delete_session": { const i = summaries.findIndex((v) => v.id === args.id); if (i >= 0) summaries.splice(i, 1); return null; }
         case "ranked_history": return history;
         case "map_art": return Object.fromEntries([["Fangwai City", "2026-11-27_19-08-07", [186, 23, 68]], ["Galaxy Estates", "2026-11-26_16-06-38", [214, 127, 35]], ["Kyoto 1568", "2026-11-26_15-31-37", [186, 23, 68]], ["Nozomi Citadel", "2026-11-27_11-40-48", [165, 99, 196]]]
           .map(([m, f, c]) => [m, { images: [`/devtest/maps/${m}/${f}.jpg`], colour: c }]));
@@ -2434,7 +2826,6 @@ var MockBackend = (() => {
   b("w-min", () => win?.minimize());
   b("w-max", () => win?.toggleMaximize());
   b("w-close", () => invoke("close_window").catch(() => win?.close()));
-  b("kofi", () => invoke("open_support").catch(() => {}));
   b("update-btn", () => { if (state.updateP == null) showUpdate(); });
   document.addEventListener("contextmenu", (e) => { if (!e.target.closest("input, textarea, [contenteditable]")) e.preventDefault(); });
   document.addEventListener("keydown", (e) => {
@@ -2470,6 +2861,7 @@ function rsEditor(s) {
   </div>`;
 }
 function wireRsEditor(s) {
+  const r0 = s.ranked || {};
   const pop = $("#rs-pop"), btn = $("#rs-edit"); if (!pop || !btn) return;
   btn.onclick = () => { pop.hidden = !pop.hidden; if (!pop.hidden) $("#rs-b").focus(); };
   $("#rs-cancel").onclick = () => (pop.hidden = true);
@@ -2486,7 +2878,16 @@ function wireRsEditor(s) {
   const num = (id) => { const v = $(id).value.trim(); return v === "" ? null : Math.round(Number(v)); };
   $("#rs-save").onclick = async () => {
     const before = num("#rs-b"), after = num("#rs-a");
-    if ([before, after].some((v) => v != null && (isNaN(v) || v < 0 || v > 200000))) { toast("RS must be a number from 0 to 200,000."); return; }
+    // Name the field at fault. A value far from the other one (or with a
+    // different digit count) is most likely a slipped key.
+    const fields = [["#rs-b", "RS before", before, after ?? r0.rs_after], ["#rs-a", "RS after", after, before ?? r0.rs_start ?? r0.rs_before]];
+    for (const el of ["#rs-b", "#rs-a"]) $(el).classList.remove("invalid");
+    for (const [id, label, v, other] of fields) {
+      let msg = null;
+      if (v != null && (isNaN(v) || v < 0 || v > 200000)) msg = `${label} must be a number from 0 to 200,000.`;
+      else if (v != null && other != null && (Math.abs(v - other) > 5000 || String(v).length !== String(other).length)) msg = `${v.toLocaleString("en-US")} looks like a typo (${label}); the other value is ${other.toLocaleString("en-US")}.`;
+      if (msg) { $(id).classList.add("invalid"); $(id).focus(); toast(msg); return; }
+    }
     try { state.report.view = await invoke("set_ranked_rs", { sessionId: s.id, before, after }); } catch (err) { toast(esc(err)); return; }
     state.ranked = null;
     const t = footage?.abs?.();

@@ -7,9 +7,9 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use windows_capture::encoder::{ImageEncoder, ImageEncoderPixelFormat, ImageFormat};
 
 use crate::ocr::Image;
+use crate::platform::JpegEncoder;
 use crate::types::{Observation, Signal};
 
 pub struct Diagnostics {
@@ -19,7 +19,7 @@ pub struct Diagnostics {
     sig: Option<BufWriter<File>>,
     last_shot_ms: i64,
     pub shot_interval_ms: i64,
-    encoder: Option<ImageEncoder>,
+    encoder: Option<JpegEncoder>,
 }
 
 #[derive(Serialize)]
@@ -87,7 +87,7 @@ impl Diagnostics {
         }
         self.last_shot_ms = t_ms;
         if self.encoder.is_none() {
-            self.encoder = ImageEncoder::new(ImageFormat::Jpeg, ImageEncoderPixelFormat::Bgra8).ok();
+            self.encoder = JpegEncoder::new().ok();
         }
         if let Some(enc) = &self.encoder {
             if let Ok(bytes) = enc.encode(&img.bgra, img.width, img.height) {
@@ -106,7 +106,11 @@ impl Diagnostics {
     }
 }
 
-/// Delete the oldest diagnostics folders until under `cap_bytes`.
+/// Bring the diagnostics folders under `cap_bytes`, oldest first. The newest
+/// folder is never deleted: it is the current run (or tonight's data), and one
+/// evening at high resolution can exceed the cap on its own. If it is still
+/// over after the older folders are gone, its oldest frames are trimmed; the
+/// jsonl logs are small and are what `hud-replay` needs, so they stay.
 pub fn prune(root: &Path, cap_bytes: u64) {
     let Ok(rd) = fs::read_dir(root) else { return };
     let mut dirs: Vec<(PathBuf, u64)> = rd
@@ -119,13 +123,41 @@ pub fn prune(root: &Path, cap_bytes: u64) {
         })
         .collect();
     dirs.sort_by(|a, b| a.0.cmp(&b.0)); // names are timestamps -> oldest first
-    let mut total: u64 = dirs.iter().map(|d| d.1).sum();
+    let Some((newest, newest_size)) = dirs.pop() else { return };
+    let mut total: u64 = dirs.iter().map(|d| d.1).sum::<u64>() + newest_size;
     for (p, s) in dirs {
         if total <= cap_bytes {
-            break;
+            return;
         }
         let _ = fs::remove_dir_all(&p);
         total = total.saturating_sub(s);
+    }
+    if total > cap_bytes {
+        trim_frames(&newest, total - cap_bytes);
+    }
+}
+
+/// Delete the oldest `frames/<t_ms>.jpg` of one folder until `excess` bytes
+/// are freed (or no frames are left).
+fn trim_frames(dir: &Path, excess: u64) {
+    let Ok(rd) = fs::read_dir(dir.join("frames")) else { return };
+    let mut frames: Vec<(i64, PathBuf, u64)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let t = p.file_stem()?.to_str()?.parse::<i64>().ok()?;
+            Some((t, p, e.metadata().ok()?.len()))
+        })
+        .collect();
+    frames.sort_by_key(|f| f.0);
+    let mut freed = 0;
+    for (_, p, s) in frames {
+        if freed >= excess {
+            break;
+        }
+        if fs::remove_file(&p).is_ok() {
+            freed += s;
+        }
     }
 }
 
@@ -142,4 +174,67 @@ fn dir_size(p: &Path) -> u64 {
         }
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("finals_diag_test_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A run folder with `frames` jpgs of `frame_bytes` each (t_ms 1000, 2000, ..).
+    fn run(root: &Path, name: &str, frames: u32, frame_bytes: usize) -> PathBuf {
+        let d = root.join(name);
+        fs::create_dir_all(d.join("frames")).unwrap();
+        for i in 1..=frames {
+            fs::write(d.join("frames").join(format!("{}.jpg", i * 1000)), vec![0u8; frame_bytes]).unwrap();
+        }
+        fs::write(d.join("observations.jsonl"), b"{}\n").unwrap();
+        fs::write(d.join("signals.jsonl"), b"{}\n").unwrap();
+        d
+    }
+
+    #[test]
+    fn older_folders_go_first() {
+        let root = tmp("older");
+        let a = run(&root, "2026-01-01_10-00-00", 2, 100);
+        let b = run(&root, "2026-01-02_10-00-00", 2, 100);
+        let c = run(&root, "2026-01-03_10-00-00", 2, 100);
+        prune(&root, 500);
+        assert!(!a.exists());
+        assert!(b.exists() && c.exists());
+        assert!(b.join("frames/1000.jpg").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn newest_survives_over_cap_with_oldest_frames_trimmed() {
+        let root = tmp("newest");
+        let old = run(&root, "2026-01-01_10-00-00", 2, 100);
+        let new = run(&root, "2026-01-02_10-00-00", 10, 100);
+        prune(&root, 500);
+        assert!(!old.exists());
+        assert!(new.exists());
+        assert!(dir_size(&new) <= 500);
+        // oldest frames (by t_ms, numerically: 2000 < 10000) went first
+        assert!(!new.join("frames/1000.jpg").exists());
+        assert!(new.join("frames/10000.jpg").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn jsonl_kept_even_when_cap_is_tiny() {
+        let root = tmp("jsonl");
+        let new = run(&root, "2026-01-02_10-00-00", 5, 100);
+        prune(&root, 1);
+        assert!(new.join("observations.jsonl").exists());
+        assert!(new.join("signals.jsonl").exists());
+        assert_eq!(fs::read_dir(new.join("frames")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

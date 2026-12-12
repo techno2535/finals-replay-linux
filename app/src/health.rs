@@ -12,9 +12,13 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+#[cfg(windows)]
+use anyhow::{Context, anyhow};
+use anyhow::Result;
 use serde::Serialize;
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::*;
+#[cfg(windows)]
 use windows::core::HSTRING;
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -52,6 +56,7 @@ impl ChunkHealth {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn mf_start() -> Result<()> {
     use std::sync::OnceLock;
     static STARTED: OnceLock<bool> = OnceLock::new();
@@ -62,15 +67,19 @@ pub(crate) fn mf_start() -> Result<()> {
     if ok { Ok(()) } else { Err(anyhow!("Media Foundation unavailable")) }
 }
 
+#[cfg(windows)]
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+#[cfg(windows)]
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 struct Sample {
     ts: i64,
     dur: i64,
     key: bool,
 }
 
+#[cfg(windows)]
 /// Every sample of one stream: (time, duration, keyframe), in file order.
 unsafe fn read_stream(r: &IMFSourceReader, stream: u32) -> Result<Vec<Sample>> {
     let mut out = Vec::new();
@@ -100,6 +109,7 @@ pub fn check_file(path: &Path) -> ChunkHealth {
     h
 }
 
+#[cfg(windows)]
 fn check_into(path: &Path, h: &mut ChunkHealth) -> Result<()> {
     mf_start()?;
     unsafe {
@@ -130,6 +140,15 @@ fn check_into(path: &Path, h: &mut ChunkHealth) -> Result<()> {
     Ok(())
 }
 
+/// The platform's container reader: `check_into` fills in `h` from the file
+/// (the Windows one reads the MP4's samples through Media Foundation).
+#[cfg(target_os = "linux")]
+#[path = "linux/health.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+use platform::check_into;
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn analyse(h: &mut ChunkHealth, video: &[Sample], audio: Option<&[Sample]>) {
     let interval = 10_000_000.0 / h.fps.max(1.0) as f64;
     h.video_frames = video.len();
@@ -262,9 +281,7 @@ pub fn picture_verdict(frames: &[(Vec<u8>, usize, usize)]) -> Result<(), String>
 
 /// Decodes a few frames spread through `path` and checks them.
 pub fn check_picture(path: &Path) -> Result<(), String> {
-    unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-    }
+    crate::platform::init_thread_com();
     let mut r = crate::video::VideoReader::open(path).map_err(|e| format!("the file doesn't open for playback ({e:#})"))?;
     let (w, h) = r.size();
     let points: Vec<i64> = match r.duration_ms {
@@ -337,6 +354,7 @@ mod tests {
         assert!(picture_verdict(&[frame(64, 64, [40, 150, 60, 255])]).is_ok());
     }
 
+    #[cfg(windows)]
     /// Writes a short H.264 MP4 whose every frame is one NV12 value.
     fn write_nv12_mp4(path: &Path, y: u8, uv: u8) {
         let (w, h, fps) = (320u32, 240u32, 30u32);
@@ -377,10 +395,24 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    /// The same file as Windows' writer makes: 5 s at 30 fps, every frame one
+    /// NV12 value, written by GStreamer's x264/VA encoder and `mp4mux`.
+    fn write_nv12_mp4(path: &Path, y: u8, uv: u8) {
+        use crate::testmedia::{self, Spec};
+        testmedia::write(path, &Spec { audio: false, fill: Box::new(move |_| (y, uv)), ..Spec::default() }).unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     /// End to end through a real file: an all-zero NV12 encode (what a
     /// broken GPU path produces) is caught; an ordinary grey one passes.
     #[test]
     fn checks_real_files() {
+        #[cfg(target_os = "linux")]
+        if !crate::testmedia::available() {
+            eprintln!("skipped: no H.264 encoder");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("fr-picture-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (green, grey) = (dir.join("green.mp4"), dir.join("grey.mp4"));

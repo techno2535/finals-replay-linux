@@ -191,7 +191,17 @@ pub enum Signal {
     RankedTable { t: i64, table: Vec<Option<i32>>, skill: Option<String> },
     /// The post-tournament "RANK SCORE UPDATE": RS for the finishing
     /// position, the performance bonus, and the new RS (read once settled).
-    RsUpdate { t: i64, base: Option<i32>, perf: Option<i32>, rs: Option<i32> },
+    ///
+    /// `loss`: the finishing-position figure was drawn in the loss colour
+    /// (the OCR can drop its minus sign), when its colour was read.
+    RsUpdate {
+        t: i64,
+        base: Option<i32>,
+        perf: Option<i32>,
+        rs: Option<i32>,
+        #[serde(default)]
+        loss: Option<bool>,
+    },
     /// Your RS, read off your scoreboard row (ranked).
     PlayerRs { t: i64, rs: i32 },
     /// The menu's "RANK SCORE n / 2,499": RS within the current division.
@@ -203,6 +213,12 @@ pub enum Signal {
     /// The post-match scoreboard tab: every player's final row (yours marked
     /// own), read cell by cell.
     FinalBoard { t: i64, rows: Vec<crate::lobby::RosterRow> },
+    /// Team labels with their tournament seed ("THE RETROS (4)") and RS, as
+    /// read off one frame (bracket, lobby, recap, final result tab).
+    TeamSeeds { t: i64, reads: Vec<crate::seeds::SeedRead> },
+    /// The post-tournament TEAM PERFORMANCE tab: a card per teammate, read
+    /// over several frames (`team::Reader`).
+    TeamCards { t: i64, cards: Vec<crate::team::TeamCard> },
 }
 
 impl Signal {
@@ -229,7 +245,9 @@ impl Signal {
             | Signal::PlayerRs { t, .. }
             | Signal::MenuRs { t, .. }
             | Signal::FinalStats { t, .. }
-            | Signal::FinalBoard { t, .. } => *t,
+            | Signal::FinalBoard { t, .. }
+            | Signal::TeamSeeds { t, .. }
+            | Signal::TeamCards { t, .. } => *t,
         }
     }
 }

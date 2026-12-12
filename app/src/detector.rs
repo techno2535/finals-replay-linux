@@ -14,6 +14,8 @@ use crate::types::{EndKind, Observation, OcrLine, OcrWord, ScoreRow, Signal, Sou
 // Killfeed entries can show up a few seconds after the popup, so hold
 // candidates long enough to merge them.
 const MERGE_HOLD_MS: i64 = 8_000;
+/// The same team seeds read again within this are not reported again.
+const SEEDS_REPEAT_MS: i64 = 3_000;
 /// Confidence of an elim or death from your killfeed row read once, and
 /// read again.
 const KILLFEED_ONE_READ: f32 = 0.7;
@@ -36,6 +38,8 @@ const KILLFEED_MEMORY_MS: i64 = 15_000;
 /// A killfeed entry not read for this long has left the feed.
 const KILLFEED_GONE_MS: i64 = 2_500;
 const POPUP_MEMORY_MS: i64 = 3_000;
+/// A second row reading at least this like the first is a twin, not a garble.
+const TWIN_SIMILARITY: f32 = 0.85;
 
 /// A killfeed row with no killer, waiting to prove it's a self-elimination.
 #[derive(Debug, Clone)]
@@ -91,6 +95,8 @@ pub struct Detector {
     /// at the real column positions (merged into the full-screen read).
     sb_core: Option<(i64, Vec<OcrLine>)>,
     self_cands: Vec<SelfCand>,
+    /// When a killer-less row naming the player settled (their own elimination).
+    self_kill_at: Option<i64>,
     /// The last full-screen read while a scoreboard was up (for a strip crop
     /// that arrives just after it).
     last_full: Option<(i64, Vec<OcrLine>)>,
@@ -117,11 +123,17 @@ pub struct Detector {
     /// last one reported.
     overview_pending: Option<(ScoreRow, i64)>,
     overview_sent: Option<(ScoreRow, i64)>,
+    team: crate::team::Reader,
     /// The last full-screen read's board was the post-match tab.
     board_post: (i64, bool),
     last_final_board: i64,
     last_rs_update: ((Option<i32>, Option<i32>, Option<i32>), i64),
     rs_update_sent: (Option<i32>, Option<i32>, Option<i32>),
+    /// The finishing-position figure's colour, as last read this panel.
+    rs_loss: Option<bool>,
+    /// The team seeds last reported, and when (the same read repeats every
+    /// frame on the result tab).
+    last_seeds: (Vec<crate::seeds::SeedRead>, i64),
 }
 
 impl Detector {
@@ -153,11 +165,15 @@ impl Detector {
             last_teams: (0, Vec::new(), None),
             overview_pending: None,
             overview_sent: None,
+            team: Default::default(),
             board_post: (0, false),
             last_final_board: 0,
             last_rs_update: ((None, None, None), 0),
             rs_update_sent: (None, None, None),
+            rs_loss: None,
+            last_seeds: (Vec::new(), i64::MIN / 2),
             self_cands: Vec::new(),
+            self_kill_at: None,
             last_full: None,
             last_player_rs: (0, i64::MIN / 2),
             last_table_t: i64::MIN / 2,
@@ -337,14 +353,25 @@ impl Detector {
                         continue;
                     }
                     let feed: Vec<String> = self.feed_seen.iter().flat_map(|(a, b, ..)| [a.clone(), b.clone()]).collect();
-                    let killer = self.extract_killer(&lines, i).or_else(|| card_candidates(&obs.lines, rules.death_card_rect, &feed).into_iter().next());
-                    self.death_seen(t, killer, Source::DeathScreen, 0.8);
+                    let named = self.extract_killer(&lines, i);
+                    // The player's own name only counts as the killer when the
+                    // text says "Eliminated by" before it (their own grenade,
+                    // a fall), not a label elsewhere on the respawn screen.
+                    // Same line, or a name line right under the heading: not a
+                    // label elsewhere on the screen that follows it in the read.
+                    let heading = named.is_some()
+                        && (self.prof.death_killer.is_match(&lines[i].text) || lines.get(i + 1).is_some_and(|n| (n.bbox().1 - lines[i].bbox().1).abs() <= 0.06));
+                    let killer = named.or_else(|| card_candidates(&obs.lines, rules.death_card_rect, &feed).into_iter().next());
+                    self.death_seen(t, killer, Source::DeathScreen, 0.8, region == "card", heading);
                 }
             }
         }
 
         if matches!(region, "full" | "top") {
             self.detect_ranked_screens(t, &lines, &mut out);
+        }
+        if matches!(region, "full" | "center") {
+            self.detect_seeds(t, &lines, &mut out);
         }
         if region == "full" {
             if let Some(row) = parse_overview(&lines) {
@@ -355,6 +382,11 @@ impl Detector {
                     out.push(Signal::FinalStats { t, row: row.clone() });
                 }
                 self.overview_pending = Some((row, t));
+            }
+        }
+        if region == "full" {
+            if let Some(cards) = self.team.feed(t, &lines) {
+                out.push(Signal::TeamCards { t, cards });
             }
         }
         if region == "sb_rs" && self.scoreboard_active(t) {
@@ -368,7 +400,7 @@ impl Detector {
         if Self::in_regions(&rules.chat_regions, region) {
             self.detect_chat(t, &obs.lines, &mut out);
         }
-        if (region == "center" || region == "full") && lines.iter().any(|l| any_match(&self.prof.own_team_wipe, &l.text) && in_zone(Claim::TeamWipe, l)) {
+        if matches!(region, "center" | "full" | "bar") && lines.iter().any(|l| any_match(&self.prof.own_team_wipe, &l.text) && in_zone(Claim::TeamWipe, l)) {
             if t - self.last_own_wipe > 30_000 {
                 out.push(Signal::OwnTeamWiped { t });
             }
@@ -465,7 +497,7 @@ impl Detector {
     // ---------------------------------------------------------------- popups
 
     /// Dead and watching a teammate: the game shows their popups ("ELIMINATED
-    /// TOE_STER" for their kill, Skyway 2026-12-01), which aren't yours. A
+    /// PLAYER_FOXTROT" for their kill, Skyway 2026-12-01), which aren't yours. A
     /// popup right after your death can still be your trade, and once the
     /// respawn countdown has run out you're back.
     fn spectating(&self, t: i64) -> bool {
@@ -500,17 +532,29 @@ impl Detector {
                 let key = victim.as_deref().map(norm_alnum).unwrap_or_default();
                 // Any popup sighting shortly after another is the same popup,
                 // unless both name clearly different victims.
+                let mut named_late = false;
                 if let Some(seen) = self.popup_seen.iter_mut().find(|(k, _)| {
                     k.is_empty() || key.is_empty() || name_similarity(k, &key) >= 0.5
                 }) {
-                    if seen.0.is_empty() {
-                        seen.0 = key;
+                    if seen.0.is_empty() && !key.is_empty() {
+                        seen.0 = key.clone();
+                        named_late = true;
                     }
                     seen.1 = t; // same popup still on screen
+                    if !named_late {
+                        continue;
+                    }
+                }
+                if named_late {
+                    // The popup's first reads had no name (the stylised word
+                    // misread); a later one has.
+                    if let Some(v) = &victim {
+                        self.name_nameless_popup_elim(t, v);
+                    }
                     continue;
                 }
                 self.popup_seen.push((key, t));
-                self.add_elim(t, victim, Source::Popup, 0.7);
+                self.add_elim(t, victim, Source::Popup, 0.7, false);
             }
             if any_match(&self.prof.assist_popup, text) {
                 // The popup stays up ~3-4 s: one popup is one assist.
@@ -537,7 +581,8 @@ impl Detector {
         }
         // "ELIMINATED BY" on one line, name on the next
         if lines[i].text.ends_with(" BY") || lines[i].text == "ELIMINATED BY" {
-            if let Some(n) = lines.get(i + 1) {
+            // (Not the card's level number, the next line of the card's own read.)
+            if let Some(n) = lines.get(i + 1).filter(|n| n.text.chars().any(|c| c.is_alphabetic())) {
                 return clean_name(&n.text);
             }
         }
@@ -580,6 +625,11 @@ impl Detector {
             if krgb.is_none() && vrgb.is_none() {
                 continue;
             }
+            // The bracket and loading screens run table headers and the
+            // map's time of day through this region, in red/blue like names.
+            if hud_table_text(&kname) || hud_table_text(&vname) {
+                continue;
+            }
             let (kk, vk) = (norm_alnum(&kname), norm_alnum(&vname));
             for c in self.self_cands.iter_mut().filter(|c| name_similarity(&c.key, &vk) >= 0.6 && t - c.last < 15_000) {
                 c.done = true; // named after all: not a self-elimination
@@ -609,6 +659,18 @@ impl Detector {
         for c in self.self_cands.iter_mut() {
             if !c.done && c.reads >= 3 && c.last - c.first >= 1_500 {
                 c.done = true;
+                if !self.player.is_empty() && name_similarity(&self.player, &c.key) >= thr {
+                    // Your own elimination: the death it belongs to (already
+                    // seen, or about to be) names you as its killer.
+                    self.self_kill_at = Some(c.first);
+                    for p in &mut self.pending {
+                        if let Signal::Death { t: pt, killer: pk @ None, .. } = &mut p.sig
+                            && (c.first - *pt).abs() <= DEATH_MERGE_WINDOW_MS
+                        {
+                            *pk = Some(self.player.clone());
+                        }
+                    }
+                }
                 out.push(Signal::Kill { t: c.first, killer: String::new(), victim: c.name.clone(), killer_rgb: None, victim_rgb: c.rgb, second: false });
             }
         }
@@ -685,11 +747,11 @@ impl Detector {
                 extra.push(None);
             }
             if player_is_killer {
-                self.add_elim(t, Some(other_name), Source::Killfeed, KILLFEED_ONE_READ);
+                self.add_elim(t, Some(other_name), Source::Killfeed, KILLFEED_ONE_READ, false);
             } else if revive_of_me {
                 self.revive_row(t, &other_name); // a teammate revived you
             } else {
-                self.death_seen(t, Some(other_name), Source::Killfeed, KILLFEED_ONE_READ);
+                self.death_seen(t, Some(other_name), Source::Killfeed, KILLFEED_ONE_READ, false, false);
             }
         }
         // A second identical row next to the first (held for two reads): the
@@ -702,9 +764,9 @@ impl Detector {
         }
         for (killer, name) in confirmed {
             if killer {
-                self.add_elim(t, Some(name), Source::Killfeed, KILLFEED_REREAD);
+                self.add_elim(t, Some(name), Source::Killfeed, KILLFEED_REREAD, true);
             } else {
-                self.death_seen(t, Some(name), Source::Killfeed, KILLFEED_REREAD);
+                self.death_seen(t, Some(name), Source::Killfeed, KILLFEED_REREAD, false, false);
             }
         }
     }
@@ -730,28 +792,58 @@ impl Detector {
 
     // ------------------------------------------------------ merge + pending
 
-    fn add_elim(&mut self, t: i64, victim: Option<String>, source: Source, conf: f32) {
+    /// `copy`: a second identical row confirmed on screen, which matched its
+    /// entry only loosely (>= 0.6). A garbled read of the row already counted
+    /// (compression, a stretched feed) is that same kill, so it folds into a
+    /// held elim of a similar name; a twin that reads as the same name
+    /// (>= `TWIN_SIMILARITY`) is the instant-revive second kill.
+    fn add_elim(&mut self, t: i64, victim: Option<String>, source: Source, conf: f32, copy: bool) {
         for p in &mut self.pending {
             if let Signal::Elim { t: pt, victim: pv, source: ps, confidence } = &mut p.sig {
-                if (*pt - t).abs() > ELIM_MERGE_WINDOW_MS || *ps == source {
+                if (*pt - t).abs() > ELIM_MERGE_WINDOW_MS {
                     continue;
                 }
-                let compatible = match (pv.as_deref(), victim.as_deref()) {
-                    (Some(a), Some(b)) => name_similarity(a, b) >= 0.7,
-                    _ => true,
+                let sim = match (pv.as_deref(), victim.as_deref()) {
+                    (Some(a), Some(b)) => Some(name_similarity(a, b)),
+                    _ => None,
+                };
+                let garbled_copy = copy && matches!(sim, Some(s) if (0.6..TWIN_SIMILARITY).contains(&s));
+                if *ps == source && !garbled_copy {
+                    continue;
+                }
+                let compatible = match sim {
+                    Some(s) => s >= 0.7 || garbled_copy,
+                    None => true,
                 };
                 if compatible {
                     *pt = (*pt).min(t);
                     if pv.is_none() {
                         *pv = victim;
                     }
-                    *ps = Source::Merged;
-                    *confidence = (confidence.max(conf) + 0.2).min(1.0);
+                    if *ps != source {
+                        *ps = Source::Merged;
+                        *confidence = (confidence.max(conf) + 0.2).min(1.0);
+                    } else {
+                        *confidence = confidence.max(conf);
+                    }
                     return;
                 }
             }
         }
         self.pending.push(Pending { sig: Signal::Elim { t, victim, source, confidence: conf } });
+    }
+
+    /// A popup read that names the victim of an elim already held without
+    /// one (from the same popup's earlier, unreadable frames).
+    fn name_nameless_popup_elim(&mut self, t: i64, victim: &str) {
+        for p in &mut self.pending {
+            if let Signal::Elim { t: pt, victim: pv @ None, source: Source::Popup | Source::Merged, .. } = &mut p.sig
+                && (*pt - t).abs() <= POPUP_MEMORY_MS
+            {
+                *pv = Some(victim.to_string());
+                return;
+            }
+        }
     }
 
     /// Your killfeed row read again while its elim or death is still held:
@@ -791,7 +883,16 @@ impl Detector {
         }
     }
 
-    fn death_seen(&mut self, t: i64, killer: Option<String>, source: Source, conf: f32) {
+    /// `card`: the killer is from the card's own read (cut whole from the
+    /// screen edge it's pinned to), which beats the fragment of it that the
+    /// full read gets on frames wider than the menu box.
+    fn death_seen(&mut self, t: i64, killer: Option<String>, source: Source, conf: f32, card: bool, own_ok: bool) {
+        // The respawn screen also shows the player's own label ("TAG
+        // PLAYERONE"), which the card read can pick up when there's no
+        // "Eliminated by" card: not a killer.
+        let killer = killer.filter(|k| own_ok || self.player.is_empty() || name_similarity(&self.player, k) < self.prof.def.name_similarity);
+        // A killer-less killfeed row naming you just settled: you eliminated yourself.
+        let killer = killer.or_else(|| self.self_kill_at.filter(|a| (t - a).abs() <= DEATH_MERGE_WINDOW_MS).map(|_| self.player.clone()));
         if self.dead && t - self.dead_last_seen > DEATH_CLEAR_MS && t - self.dead_since > DEAD_MIN_MS {
             self.dead = false;
         }
@@ -799,13 +900,27 @@ impl Detector {
             self.dead = false;
         }
         let revived_at = self.revived_at;
+        // Names on the killfeed right now: a killer read that matches one is
+        // surer than one that doesn't.
+        let feed: Vec<String> = self.feed_seen.iter().flat_map(|(a, b, ..)| [a.clone(), b.clone()]).collect();
+        let on_feed = |n: &str| {
+            let k = norm_alnum(n);
+            feed.iter().any(|f| name_similarity(f, &k) >= 0.7)
+        };
         // Merge into a recent pending death (screen persists, killfeed lags),
         // unless the player was revived in between.
         for p in &mut self.pending {
             if let Signal::Death { t: pt, killer: pk, source: ps, confidence } = &mut p.sig {
                 let revive_between = revived_at > (*pt).min(t) && revived_at <= (*pt).max(t);
                 if (t - *pt).abs() <= DEATH_MERGE_WINDOW_MS && !revive_between {
-                    if pk.is_none() && killer.is_some() {
+                    // The first read of the card is often a fragment ("NP" for
+                    // "PLAYER_JULIET"): a later one on the killfeed wins.
+                    let better = match (pk.as_deref(), killer.as_deref()) {
+                        (None, Some(_)) => true,
+                        (Some(old), Some(new)) => (!on_feed(old) && on_feed(new)) || (card && old != new && !(on_feed(old) && !on_feed(new))),
+                        _ => false,
+                    };
+                    if better {
                         *pk = killer.clone();
                     }
                     if *ps != source && *ps != Source::Merged {
@@ -851,25 +966,52 @@ impl Detector {
         }
     }
 
+    /// The round a line names, if it reads like a round banner.
+    fn round_label(&self, l: &OcrLine) -> Option<(String, Option<u8>)> {
+        let header = l.words.first().map(|w| w.x < 0.12 && w.y < 0.1).unwrap_or(false);
+        let skip = l.text.contains('/') || l.text.contains("RESULT") || l.text.contains("ROUNDS") || l.text.contains(':')
+            || (l.text.contains("FINAL") && !header);
+        if skip {
+            return None;
+        }
+        self.prof.round_banner.iter().find_map(|r| r.captures(&l.text)).map(|c| {
+            let g = c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+            match g.parse::<u8>() {
+                Ok(n) => (format!("Round {n}"), Some(n)),
+                Err(_) => (title_case(&g), None),
+            }
+        })
+    }
+
     fn detect_banners(&mut self, t: i64, lines: &[OcrLine], out: &mut Vec<Signal>) {
+        // The tournament bracket screen lists every round ("KNOCKOUT ROUND 2",
+        // "KNOCKOUT ROUND 1", ...) with the current one only in the top-left
+        // header. A banner is a single round, so when a frame names several,
+        // only the header counts; otherwise the labels would flip back and
+        // forth on every frame.
+        // The header is the glowing title, and it gets misread there ("DUT
+        // ROUND 7" for "KNOCKOUT ROUND 1"): on this screen it counts only
+        // when the list shows the same round.
+        let mut seen: Vec<String> = Vec::new();
+        let mut listed: Vec<String> = Vec::new();
+        for l in lines {
+            let Some((label, _)) = self.round_label(l) else { continue };
+            if !seen.contains(&label) {
+                seen.push(label.clone());
+            }
+            if !l.words.first().is_some_and(|w| w.x < 0.12 && w.y < 0.1) {
+                listed.push(label);
+            }
+        }
+        let bracket = seen.len() > 1;
         for l in lines {
             let first = l.words.first();
             let header = first.map(|w| w.x < 0.12 && w.y < 0.1).unwrap_or(false);
-            let skip_banner = l.text.contains('/') || l.text.contains("RESULT") || l.text.contains("ROUNDS") || l.text.contains(':')
-                || (l.text.contains("FINAL") && !header);
-            for r in self.prof.round_banner.iter().filter(|_| !skip_banner) {
-                if let Some(c) = r.captures(&l.text) {
-                    let g = c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
-                    let (label, number) = match g.parse::<u8>() {
-                        Ok(n) => (format!("Round {n}"), Some(n)),
-                        Err(_) => (title_case(&g), None),
-                    };
-                    if !(self.last_round.0 == label && t - self.last_round.1 < 60_000) {
-                        out.push(Signal::RoundBanner { t, label: label.clone(), number });
-                    }
-                    self.last_round = (label, t);
-                    break;
+            if let Some((label, number)) = self.round_label(l).filter(|(label, _)| if bracket { header && listed.contains(label) } else { true }) {
+                if !(self.last_round.0 == label && t - self.last_round.1 < 60_000) {
+                    out.push(Signal::RoundBanner { t, label: label.clone(), number });
                 }
+                self.last_round = (label, t);
             }
             // Mode names also appear in progress/button text on summary screens
             // ("WORLD TOUR BADGE: 14/24", "PLAY AGAIN - QUICK CASH"): ignore those.
@@ -906,6 +1048,17 @@ impl Detector {
                 self.last_mode = (name, t);
             }
         }
+    }
+
+    /// Team labels with a tournament seed. Repeats are held back for a few
+    /// seconds; the session counts reads, so a few per screen are enough.
+    fn detect_seeds(&mut self, t: i64, lines: &[OcrLine], out: &mut Vec<Signal>) {
+        let reads = crate::seeds::parse_reads(&self.prof.def.rules.team_names, lines);
+        if reads.is_empty() || (reads == self.last_seeds.0 && t - self.last_seeds.1 < SEEDS_REPEAT_MS) {
+            return;
+        }
+        self.last_seeds = (reads.clone(), t);
+        out.push(Signal::TeamSeeds { t, reads });
     }
 
     /// Ranked screens: the round-intro RS table, the final placement, and the
@@ -982,10 +1135,15 @@ impl Detector {
             let label_y = |keys: &[&str]| {
                 lines.iter().find(|l| l.bbox().0 < hx - 0.1 && l.cy() > hy && l.cy() < hy + 0.2 && keys.iter().any(|k| l.text.to_ascii_uppercase().contains(k))).map(|l| l.cy())
             };
-            let value_at = |y: f32| {
-                lines.iter().find(|l| (l.cy() - y).abs() < 0.012 && l.bbox().0 > hx + 0.02 && l.bbox().0 < hx + 0.11).and_then(|l| rs_amount(&l.text))
-            };
-            let base = label_y(&["FINISHING", "POSITION"]).and_then(value_at);
+            let value_line = |y: f32| lines.iter().find(|l| (l.cy() - y).abs() < 0.012 && l.bbox().0 > hx + 0.02 && l.bbox().0 < hx + 0.11);
+            let value_at = |y: f32| value_line(y).and_then(|l| rs_amount(&l.text));
+            let base_y = label_y(&["FINISHING", "POSITION"]);
+            let base = base_y.and_then(value_at);
+            // The number's colour survives a lost minus sign: losses are
+            // pink-red, gains yellow.
+            if base.is_some() && let Some(loss) = base_y.and_then(value_line).and_then(|l| l.words.iter().find_map(|w| w.rgb)).and_then(loss_colour) {
+                self.rs_loss = Some(loss);
+            }
             let perf = label_y(&["BONUS", "PERFORMANCE"]).and_then(value_at);
             let rs = lines
                 .iter()
@@ -995,6 +1153,7 @@ impl Detector {
             // A new panel (the next game's): nothing carries over from the last.
             if t - self.last_rs_update.1 > RS_PANEL_GAP_MS {
                 self.rs_update_sent = (None, None, None);
+                self.rs_loss = None;
                 self.last_rs_update = ((None, None, None), 0);
             }
             // The breakdown is printed as it stands; the new RS counts up
@@ -1005,7 +1164,7 @@ impl Detector {
             let settled_rs = if recent && rs.is_some() && rs == pr { rs } else { sent_r };
             let settled = (base.or(sent_b), perf.or(sent_p), settled_rs);
             if settled != self.rs_update_sent {
-                out.push(Signal::RsUpdate { t, base: settled.0, perf: settled.1, rs: settled.2 });
+                out.push(Signal::RsUpdate { t, base: settled.0, perf: settled.1, rs: settled.2, loss: self.rs_loss });
                 self.rs_update_sent = settled;
             }
             self.last_rs_update = (read, t);
@@ -1430,6 +1589,14 @@ pub fn parse_roster(prof: &HudProfile, player: &str, lines: &[OcrLine]) -> Optio
         .filter(|w| w.cy() > header_y + 0.015 && w.x > rows_x && w.x < first_col - 0.05)
         .filter(|w| w.text.chars().filter(|c| c.is_alphabetic()).count() >= 3)
         .collect();
+    // The end-of-match banner ("THE JET SETTERS" over the fading board) is
+    // several times a name's height; a row's name is not.
+    if names.len() >= 3 {
+        let mut hs: Vec<f32> = names.iter().map(|w| w.h).collect();
+        hs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let tall = hs[hs.len() / 2] * 2.5;
+        names.retain(|w| w.h <= tall);
+    }
     names.sort_by(|a, b| a.cy().partial_cmp(&b.cy()).unwrap());
     let mut rows = Vec::new();
     let mut last_y = -1.0f32;
@@ -1490,6 +1657,11 @@ pub fn parse_roster(prof: &HudProfile, player: &str, lines: &[OcrLine]) -> Optio
                 "H" => Some('H'),
                 _ => None,
             });
+        // A team's name is no player: without any stat, one that reads as an
+        // official team name is the team's label.
+        if stats == ScoreRow::default() && !own && snap_team(&rules.team_names, &joined).is_some() {
+            continue;
+        }
         rows.push(RosterRow { name, rgb: if own { None } else { w.rgb }, own, stats, build, tag, rs: None, cells: false });
     }
     if rows.len() < 3 {
@@ -1553,6 +1725,20 @@ fn is_icon_noise(s: &str) -> bool {
 
 /// A plausible player name: at least 3 letters/digits with 2+ letters, and not
 /// HUD words like a score line.
+/// Text of the bracket / loading screens that can read as a killfeed name:
+/// the rewards table's headers ("PLACE", "RS REWARDS") and the clock time
+/// of the map ("2:00 PM", read "2.00 PM").
+fn hud_table_text(s: &str) -> bool {
+    let u = s.trim().to_uppercase();
+    if matches!(u.as_str(), "PLACE" | "REWARDS" | "RS REWARDS") {
+        return true;
+    }
+    u.strip_suffix("AM").or_else(|| u.strip_suffix("PM")).is_some_and(|t| {
+        let t = t.trim();
+        t.chars().any(|c| c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || matches!(c, ':' | '.'))
+    })
+}
+
 fn plausible_name(s: &str) -> bool {
     let alnum = s.chars().filter(|c| c.is_alphanumeric()).count();
     let letters = s.chars().filter(|c| c.is_alphabetic()).count();
@@ -1698,6 +1884,20 @@ fn tournament_winners(s: &str) -> bool {
 
 /// An RS figure on the RS update ("1,194 RS", "32 RS", "-368 RS", "0 RS"
 /// read as "ORS"): an optional sign, then the number.
+/// Whether the RS update's figure is drawn as a loss: pink-red (blue well
+/// above zero) against a gain's yellow or orange (almost no blue, some green).
+/// None for anything else: the grey of a 0, or the saturated red of the
+/// results screen's wash, which the sample can land on instead of the figure.
+fn loss_colour([r, g, b]: [u8; 3]) -> Option<bool> {
+    if r >= 140 && b >= 55 && g <= 110 && r - g >= 80 && b > g / 2 {
+        Some(true)
+    } else if r >= 180 && b <= 40 && g >= 90 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn rs_amount(s: &str) -> Option<i32> {
     let t: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     let mut cs = t.chars().peekable();
@@ -2418,6 +2618,56 @@ mod tests {
     }
 
     #[test]
+    fn garbled_victim_name_is_not_a_second_elim() {
+        let mut d = Detector::new(HudProfile::default_profile(), "PlayerOne");
+        let row = |y: f32, victim: &str| line(vec![w("PlayerOne", 0.75, y, 0.08), w(">", 0.84, y, 0.01), w(victim, 0.86, y, 0.07)]);
+        d.feed(&obs(1000, "center", vec![line(vec![w("ELIMINATED", 0.45, 0.6, 0.08), w("Mockingbird384", 0.54, 0.6, 0.06)])]));
+        d.feed(&obs(1300, "killfeed", vec![row(0.05, "Mockingbird384")]));
+        // Compression garbles the row on later reads, and the same row shows
+        // twice in a frame (once clean, once garbled).
+        d.feed(&obs(3000, "killfeed", vec![row(0.05, "Mockingbird384"), row(0.08, "Mxckxngbxrd384")]));
+        d.feed(&obs(3400, "killfeed", vec![row(0.05, "Mockingbird384"), row(0.08, "Mxckxngbxrd384")]));
+        let s = drain(&mut d);
+        assert_eq!(s.iter().filter(|x| matches!(x, Signal::Elim { .. })).count(), 1, "{s:?}");
+    }
+
+    #[test]
+    fn garbled_second_copy_folds_into_a_killfeed_only_elim() {
+        let mut d = Detector::new(HudProfile::default_profile(), "PlayerOne");
+        let row = |y: f32, victim: &str| line(vec![w("PlayerOne", 0.75, y, 0.08), w(">", 0.84, y, 0.01), w(victim, 0.86, y, 0.07)]);
+        d.feed(&obs(1000, "killfeed", vec![row(0.05, "Mockingbird384")]));
+        for t in [2000, 2400] {
+            d.feed(&obs(t, "killfeed", vec![row(0.05, "Mockingbird384"), row(0.08, "Mxckxngbxrd384")]));
+        }
+        let s = drain(&mut d);
+        assert_eq!(s.iter().filter(|x| matches!(x, Signal::Elim { .. })).count(), 1, "{s:?}");
+    }
+
+    #[test]
+    fn identical_second_row_is_still_a_second_elim() {
+        let mut d = Detector::new(HudProfile::default_profile(), "PlayerOne");
+        let row = |y: f32, victim: &str| line(vec![w("PlayerOne", 0.75, y, 0.08), w(">", 0.84, y, 0.01), w(victim, 0.86, y, 0.07)]);
+        d.feed(&obs(1000, "killfeed", vec![row(0.05, "Mockingbird384")]));
+        for t in [2000, 2400] {
+            d.feed(&obs(t, "killfeed", vec![row(0.05, "Mockingbird384"), row(0.08, "Mockingbird384")]));
+        }
+        let s = drain(&mut d);
+        assert_eq!(s.iter().filter(|x| matches!(x, Signal::Elim { .. })).count(), 2, "{s:?}");
+    }
+
+    #[test]
+    fn two_similar_names_a_second_apart_are_two_elims() {
+        let mut d = Detector::new(HudProfile::default_profile(), "PlayerOne");
+        let row = |t, victim: &str| {
+            obs(t, "killfeed", vec![line(vec![w("PlayerOne", 0.75, 0.05, 0.08), w(">", 0.84, 0.05, 0.01), w(victim, 0.86, 0.05, 0.07)])])
+        };
+        d.feed(&row(1000, "Mockingbird384"));
+        d.feed(&row(2000, "Zebra_Nine"));
+        let s = drain(&mut d);
+        assert_eq!(s.iter().filter(|x| matches!(x, Signal::Elim { .. })).count(), 2, "{s:?}");
+    }
+
+    #[test]
     fn death_screen_persists_as_one_death() {
         let mut d = det();
         for i in 0..10 {
@@ -2439,6 +2689,29 @@ mod tests {
         }
     }
 
+    /// Real case (2026-12-10, "Respawn available in 13" with no "Eliminated by"
+    /// card): the player's own label on the respawn screen, read from the
+    /// card's corner, was taken as the killer.
+    #[test]
+    fn own_label_on_the_respawn_screen_is_not_the_killer() {
+        let mut d = Detector::new(HudProfile::default_profile(), "PlayerOne");
+        let tall = |t: &str, x: f32, wd: f32| OcrWord { h: 0.026, ..w(t, x, 0.95, wd) };
+        let full = |t: i64, n: &str, own: bool| {
+            let mut lines = vec![line(vec![tall("RESPAWN", 0.38, 0.07), tall("AVAILABLE", 0.45, 0.08), tall("IN", 0.54, 0.02), tall(n, 0.56, 0.02)])];
+            if own {
+                lines.push(line(vec![OcrWord { h: 0.022, ..w("PlayerOne", 0.92, 0.3, 0.076) }]));
+            }
+            obs(t, "full", lines)
+        };
+        let mut all = d.feed(&full(1_796_960_575_543, "13", false));
+        all.extend(d.feed(&full(1_796_960_578_757, "10", true)));
+        all.extend(d.feed(&full(1_796_960_579_926, "9", true)));
+        all.extend(drain(&mut d));
+        let deaths: Vec<_> = all.iter().filter(|s| matches!(s, Signal::Death { .. })).collect();
+        assert_eq!(deaths.len(), 1, "{all:?}");
+        assert!(matches!(deaths[0], Signal::Death { killer: None, .. }), "{deaths:?}");
+    }
+
     #[test]
     fn second_death_after_respawn() {
         let mut d = det();
@@ -2453,6 +2726,19 @@ mod tests {
         assert_eq!(deaths, 2);
     }
 
+    /// Real case (ranked, 2026-12-10): the popup's first frames read only
+    /// "ELIMINATION +250" and the name ("PLAYER_HOTEL") came a few frames later;
+    /// the elim was kept without it.
+    #[test]
+    fn popup_name_read_later_names_the_elim() {
+        let mut d = det();
+        d.feed(&obs(1000, "center", vec![line(vec![w("ELIMINATION", 0.43, 0.7, 0.07), w("+250", 0.52, 0.7, 0.03)])]));
+        d.feed(&obs(1400, "center", vec![line(vec![w("ELIMINATED", 0.43, 0.65, 0.06), w("PLAYER_HOTEL", 0.5, 0.65, 0.07)])]));
+        let s = drain(&mut d);
+        let elims: Vec<_> = s.iter().filter_map(|s| if let Signal::Elim { victim, .. } = s { Some(victim.clone()) } else { None }).collect();
+        assert_eq!(elims, vec![Some("PLAYER_HOTEL".to_string())], "{s:?}");
+    }
+
     #[test]
     fn elim_popup_excludes_own_death() {
         let mut d = det();
@@ -2463,7 +2749,7 @@ mod tests {
     }
 
     /// Real case (Skyway, 2026-12-01): dead, respawn counting down, watching
-    /// a teammate whose kill popped "ELIMINATED TOE_STER". Not your elim;
+    /// a teammate whose kill popped "ELIMINATED PLAYER_FOXTROT". Not your elim;
     /// once the countdown has run out a popup is yours again.
     #[test]
     fn spectated_teammates_popup_is_not_your_elim() {
@@ -2475,12 +2761,64 @@ mod tests {
         for (k, n) in (0..28).zip((2..=29).rev()) {
             d.feed(&timer(2_000 + k * 1_000, n));
         }
-        let mut all = d.feed(&popup(29_300, "TOE_STER"));
+        let mut all = d.feed(&popup(29_300, "PLAYER_FOXTROT"));
         // Respawned: the countdown ran out a few seconds ago.
         all.extend(d.feed(&popup(45_000, "BEN.YEDDER")));
         all.extend(drain(&mut d));
         let elims: Vec<Option<String>> = all.into_iter().filter_map(|s| match s { Signal::Elim { victim, .. } => Some(victim), _ => None }).collect();
         assert_eq!(elims, vec![Some("BEN.YEDDER".to_string())]);
+    }
+
+    /// Real 21:9 footage (2026-12-10, killed by PlayerThree): the game pins the
+    /// killer card to the right screen edge, so the full read (menu box) only
+    /// gets a sliver of it ("NP"), while the card's own read, cut from that
+    /// edge, has the whole card. Its killer wins; the respawn bar read in the
+    /// full frame makes the teammate's popup 9 s on (a kill by whoever the
+    /// player is spectating, "ELIMINATED VO1D PLAYERTHREE") not the player's.
+    #[test]
+    fn killer_card_read_from_the_screen_edge_names_the_killer() {
+        let mut d = det();
+        let tall = |s: &str, x: f32, wd: f32| OcrWord { h: 0.026, ..w(s, x, 0.952, wd) };
+        let hd = |s: &str, x: f32, y: f32, wd: f32| OcrWord { h: 0.0147, ..w(s, x, y, wd) };
+        // The card region's read of the card, as measured (x, y in the
+        // reference layout).
+        let card = |t: i64| {
+            obs(t, "card", vec![
+                line(vec![hd("ELIMINATED", 0.8496, 0.2649, 0.0518), hd("BY", 0.9014, 0.2649, 0.0113)]),
+                line(vec![hd("30", 0.9475, 0.3119, 0.0219)]),
+                line(vec![hd("VO1ID", 0.7997, 0.3289, 0.0216)]),
+                line(vec![hd("PLAYERTHREE", 0.8220, 0.3291, 0.0510)]),
+            ])
+        };
+        // First, the sliver in the full read, with the respawn bar.
+        d.feed(&obs(1_000, "full", vec![line(vec![hd("ELIMINATED", 0.96, 0.2649, 0.04)]), line(vec![hd("NP", 0.965, 0.3289, 0.02)])]));
+        d.feed(&obs(2_000, "full", vec![line(vec![tall("RESPAWN", 0.382, 0.072), tall("AVAILABLE", 0.453, 0.072), tall("IN", 0.525, 0.016), tall("28", 0.541, 0.02)])]));
+        for t in (3_000..9_000).step_by(1_000) {
+            d.feed(&card(t));
+        }
+        let popup = obs(9_500, "center", vec![line(vec![w("ELIMINATED", 0.426, 0.65, 0.061), w("VO1D", 0.49, 0.65, 0.03), w("PLAYER", 0.52, 0.65, 0.04), w("THREE", 0.57, 0.65, 0.02)])]);
+        let mut all = d.feed(&popup);
+        all.extend(drain(&mut d));
+        let deaths: Vec<Option<String>> = all.iter().filter_map(|s| match s { Signal::Death { killer, .. } => Some(killer.clone()), _ => None }).collect();
+        assert_eq!(deaths, vec![Some("PLAYERTHREE".to_string())], "{all:?}");
+        assert!(!all.iter().any(|s| matches!(s, Signal::Elim { .. })), "{all:?}");
+    }
+
+    /// A taller-than-16:9 frame puts the respawn bar at the screen bottom: its
+    /// own read counts as the death screen (and the team wipe banner).
+    #[test]
+    fn the_bottom_bar_read_on_its_own_is_the_death_screen() {
+        let mut d = det();
+        let tall = |s: &str, x: f32, wd: f32| OcrWord { h: 0.026, ..w(s, x, 0.952, wd) };
+        let bar = |t: i64, n: &str| obs(t, "bar", vec![line(vec![tall("RESPAWN", 0.382, 0.072), tall("AVAILABLE", 0.453, 0.072), tall("IN", 0.525, 0.016), tall(n, 0.541, 0.02)])]);
+        let mut all = d.feed(&bar(1_000, "28"));
+        all.extend(d.feed(&bar(2_000, "27")));
+        all.extend(d.feed(&obs(6_000, "center", vec![line(vec![w("ELIMINATED", 0.426, 0.65, 0.061), w("PLAYER_FOXTROT", 0.5, 0.65, 0.05)])])));
+        all.extend(d.feed(&obs(7_000, "bar", vec![line(vec![tall("TEAM", 0.40, 0.04), tall("RESPAWNING", 0.45, 0.09), tall("IN", 0.55, 0.02)])])));
+        all.extend(drain(&mut d));
+        assert_eq!(all.iter().filter(|s| matches!(s, Signal::Death { .. })).count(), 1, "{all:?}");
+        assert!(!all.iter().any(|s| matches!(s, Signal::Elim { .. })), "{all:?}");
+        assert!(all.iter().any(|s| matches!(s, Signal::OwnTeamWiped { .. })), "{all:?}");
     }
 
     /// A row of yours read once is less sure than one read again: two rows
@@ -2632,6 +2970,26 @@ mod tests {
     /// Real case (Fangwai, then Kyoto, 2026-12-01): the next game's panel
     /// started from the last game's figures (its new RS, its bonus) when its
     /// own hadn't been read yet. Nothing carries over between panels.
+    #[test]
+    fn the_rs_figure_colour_tells_a_loss_from_a_gain() {
+        // Real samples, 2026-12-11: -995, a counting gain, a settled gain, a grey 0.
+        assert_eq!(loss_colour([206, 89, 113]), Some(true));
+        assert_eq!(loss_colour([192, 70, 96]), Some(true));
+        assert_eq!(loss_colour([250, 165, 24]), Some(false));
+        assert_eq!(loss_colour([244, 103, 13]), Some(false));
+        assert_eq!(loss_colour([150, 150, 150]), None);
+        // The red wash behind a 5th-place loss (2026-12-11), not a gain.
+        assert_eq!(loss_colour([185, 1, 6]), None);
+        assert_eq!(loss_colour([205, 20, 28]), None);
+        assert_eq!(loss_colour([193, 33, 44]), None);
+        // 5th, 2026-12-11 22:04: the -541 figure is faint over the same wash.
+        for c in [[140, 5, 26], [149, 2, 14], [167, 0, 2], [175, 0, 0], [144, 2, 8]] {
+            assert_eq!(loss_colour(c), None);
+        }
+        // A pale, desaturated pink is no gain either.
+        assert_eq!(loss_colour([200, 150, 160]), None);
+    }
+
     #[test]
     fn rs_update_starts_fresh_each_game() {
         let frame = |base: &str, perf: &str, rs: &str| {
@@ -2917,6 +3275,66 @@ mod tests {
         assert!(s.iter().any(|s| matches!(s, Signal::MatchEnd { kind: EndKind::Advance, .. })));
     }
     #[test]
+    fn bracket_screen_lists_rounds_without_flipping_banners() {
+        // Tournament bracket (real frame, 22:31:13): "KNOCKOUT ROUND 2" and
+        // "KNOCKOUT ROUND 1" both in the centre, the current round only in the
+        // top-left header.
+        let mut d = det();
+        let rows = || vec![
+            line(vec![w("KNOCKOUT", 0.416, 0.314, 0.09), w("ROUND", 0.512, 0.314, 0.058), w("2", 0.576, 0.314, 0.01)]),
+            line(vec![w("KNOCKOUT", 0.415, 0.542, 0.09), w("ROUND", 0.512, 0.542, 0.058), w("1", 0.571, 0.542, 0.01)]),
+        ];
+        let banners = |s: &[Signal]| s.iter().filter(|x| matches!(x, Signal::RoundBanner { .. })).count();
+        for i in 0..5 {
+            assert_eq!(banners(&d.feed(&obs(1000 + i * 300, "center", rows()))), 0);
+        }
+        let mut full = rows();
+        full.push(line(vec![w("KNOCKOUT", 0.04, 0.03, 0.09), w("ROUND", 0.14, 0.03, 0.06), w("1", 0.2, 0.03, 0.01)]));
+        let s = d.feed(&obs(3000, "full", full));
+        assert!(matches!(s.as_slice(), [Signal::RoundBanner { number: Some(1), .. }]), "{s:?}");
+    }
+
+    #[test]
+    fn bracket_title_misread_is_not_a_round_banner() {
+        // Real frame (2026-12-10 22:20:26, the bracket before the game): the
+        // glowing title "KNOCKOUT ROUND 1" read as "DUT ROUND 7" in the
+        // top-left header, with the list below it correct.
+        let mut d = det();
+        let full = |title: &str, n: &str| {
+            obs(1_796_959_226_855, "full", vec![
+                line(vec![w(title, 0.0016, 0.030, 0.033), w("ROUND", 0.039, 0.030, 0.07), w(n, 0.11, 0.030, 0.014)]),
+                line(vec![w("FINAL", 0.443, 0.077, 0.05), w("ROUND", 0.495, 0.077, 0.06)]),
+                line(vec![w("KNOCKOUT", 0.414, 0.306, 0.094), w("ROUND", 0.513, 0.306, 0.059), w("2", 0.575, 0.306, 0.012)]),
+                line(vec![w("KNOCKOUT", 0.417, 0.538, 0.093), w("ROUND1", 0.514, 0.538, 0.071)]),
+            ])
+        };
+        let s = d.feed(&full("DUT", "7"));
+        assert!(!s.iter().any(|x| matches!(x, Signal::RoundBanner { .. })), "{s:?}");
+        // The same frame with the title read right is the round.
+        let s = d.feed(&full("KNOCKOUT", "1"));
+        assert!(matches!(s.as_slice(), [Signal::RoundBanner { number: Some(1), .. }]), "{s:?}");
+    }
+
+    #[test]
+    fn bracket_screen_table_and_clock_are_not_kills() {
+        // Real killfeed reads on the bracket and loading screens (2026-12-10):
+        // the rewards table's header row, and the map's clock time.
+        let w = |t: &str, x: f32, y: f32, ww: f32, rgb: [u8; 3]| OcrWord { text: t.into(), x, y, w: ww, h: 0.014, rgb: Some(rgb) };
+        let red = [185, 25, 3];
+        let rows = vec![
+            line(vec![w("PLACE", 0.783, 0.151, 0.024, red), w("RS", 0.890, 0.153, 0.010, red), w("REWARDS", 0.902, 0.153, 0.042, red)]),
+            line(vec![w("STANDARD", 0.780, 0.058, 0.038, red), w("ISSUE", 0.817, 0.058, 0.023, red), w("2.00", 0.915, 0.057, 0.017, red), w("PM", 0.934, 0.057, 0.010, red)]),
+        ];
+        let mut d = det();
+        let mut all = Vec::new();
+        for i in 0..3 {
+            all.extend(d.feed(&obs(1_000 + i * 700, "killfeed", rows.clone())));
+        }
+        all.extend(drain(&mut d));
+        assert!(!all.iter().any(|x| matches!(x, Signal::Kill { .. })), "{all:?}");
+    }
+
+    #[test]
     fn same_kill_twice_on_screen_is_two_kills() {
         // An instant revive and the same elim again: two identical rows at
         // once. One row read over and over (and flickering) stays one kill.
@@ -2944,6 +3362,53 @@ mod tests {
         // Both stay on screen: still two.
         sigs.extend(d.feed(&frame(6_600, vec![row(0.03), row(0.05)])));
         assert_eq!(kills(&sigs), 2, "{sigs:?}");
+    }
+
+    /// "ELIMINATED BY" followed by your own name is a self-elimination.
+    #[test]
+    fn eliminated_by_your_own_name_is_a_self_kill() {
+        let mut d = Detector::new(HudProfile::default_profile(), "PlayerOne");
+        d.feed(&obs(1_000, "full", vec![line(vec![w("ELIMINATED", 0.4, 0.5, 0.08), w("BY", 0.49, 0.5, 0.02), w("PLAYERONE", 0.52, 0.5, 0.1)])]));
+        let s = drain(&mut d);
+        let deaths: Vec<_> = s.iter().filter(|x| matches!(x, Signal::Death { .. })).collect();
+        assert_eq!(deaths.len(), 1, "{s:?}");
+        assert!(matches!(deaths[0], Signal::Death { killer: Some(k), .. } if k.eq_ignore_ascii_case("PlayerOne")), "{deaths:?}");
+    }
+
+    /// A real killer's card the OCR couldn't read, with your own label in the
+    /// corner: not a self-elimination.
+    #[test]
+    fn unreadable_killer_card_with_own_label_is_not_a_self_kill() {
+        let mut d = Detector::new(HudProfile::default_profile(), "PlayerOne");
+        let tall = |t: &str, x: f32, wd: f32| OcrWord { h: 0.026, ..w(t, x, 0.95, wd) };
+        let lines = vec![
+            line(vec![tall("ELIMINATED", 0.4, 0.08), tall("BY", 0.49, 0.02)]),
+            line(vec![OcrWord { h: 0.022, ..w("PlayerOne", 0.92, 0.3, 0.076) }]),
+        ];
+        d.feed(&obs(1_000, "full", lines));
+        let s = drain(&mut d);
+        let deaths: Vec<_> = s.iter().filter(|x| matches!(x, Signal::Death { .. })).collect();
+        assert_eq!(deaths.len(), 1, "{s:?}");
+        assert!(matches!(deaths[0], Signal::Death { killer: None, .. }), "{deaths:?}");
+    }
+
+    /// A killer-less "> You" row plus a death screen with no readable killer.
+    #[test]
+    fn killerless_row_naming_you_makes_the_death_a_self_kill() {
+        let rw = |t: &str, x: f32, wd: f32| OcrWord { text: t.into(), x, y: 0.026, w: wd, h: 0.014, rgb: Some([0, 133, 191]) };
+        let row = |t: i64| obs(t, "killfeed", vec![OcrLine::from_words(vec![rw(">", 0.882, 0.004), rw("PlayerOne", 0.918, 0.07)])]);
+        let tall = |t: &str, x: f32, wd: f32| OcrWord { h: 0.026, ..w(t, x, 0.95, wd) };
+        let mut d = Detector::new(HudProfile::default_profile(), "PlayerOne");
+        let mut sigs = Vec::new();
+        for k in 0..4 {
+            sigs.extend(d.feed(&row(1_000 + k * 700)));
+        }
+        sigs.extend(d.feed(&obs(3_000, "full", vec![line(vec![tall("RESPAWN", 0.38, 0.07), tall("AVAILABLE", 0.45, 0.08), tall("IN", 0.54, 0.02), tall("13", 0.56, 0.02)])])));
+        sigs.extend(drain(&mut d));
+        let deaths: Vec<_> = sigs.iter().filter(|x| matches!(x, Signal::Death { .. })).collect();
+        assert_eq!(deaths.len(), 1, "{sigs:?}");
+        assert!(matches!(deaths[0], Signal::Death { killer: Some(k), .. } if k == "PlayerOne"), "{deaths:?}");
+        assert!(!sigs.iter().any(|x| matches!(x, Signal::Elim { .. })), "{sigs:?}");
     }
 
     #[test]
@@ -3281,4 +3746,128 @@ pub fn killfeed_rows(lines: &[OcrLine]) -> Vec<(String, String)> {
             (kc.is_some() || vc.is_some()).then_some((k, v))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod board_row_tests {
+    use super::*;
+
+    type Row = &'static [(&'static str, f32, f32, f32, f32)];
+
+    fn lines(rows: &[Row]) -> Vec<OcrLine> {
+        rows.iter().map(|r| OcrLine::from_words(r.iter().map(|&(t, x, y, w, h)| OcrWord { text: t.into(), x, y, w, h, rgb: None }).collect())).collect()
+    }
+
+    /// The tournament results board of a real 32:9 YouTube video (shown as
+    /// 3840x1080), one full-screen read as it fades to the "WINNERS" banner:
+    /// the banner's "THE JET SETTERS" is read as one word of a name's width.
+    /// Luckyholster (club tag box "330H") has no E and A in this read.
+    const TOURNAMENT_FULL: &[Row] = &[
+    &[("CASHOUT", 0.071, 0.041, 0.085, 0.031)],
+    &[("0", 0.446, 0.161, 0.003, 0.010)],
+    &[("R", 0.469, 0.161, 0.003, 0.011)],
+    &[("SCOREBOARD", 0.024, 0.157, 0.074, 0.021)],
+    &[("COMBAT", 0.519, 0.159, 0.031, 0.015)],
+    &[("SUPPORT", 0.577, 0.159, 0.034, 0.015)],
+    &[("OBJECTIVE", 0.635, 0.159, 0.035, 0.015)],
+    &[("11", 0.397, 0.207, 0.010, 0.014), ("5", 0.421, 0.207, 0.006, 0.014)],
+    &[("3", 0.444, 0.207, 0.005, 0.014)],
+    &[("4", 0.492, 0.207, 0.004, 0.014)],
+    &[("M", 0.145, 0.208, 0.006, 0.013), ("PLAYER_ALPHA#0001", 0.161, 0.208, 0.104, 0.013)],
+    &[("1", 0.468, 0.208, 0.005, 0.013)],
+    &[("499", 0.585, 0.205, 0.018, 0.018)],
+    &[("8,389", 0.520, 0.206, 0.031, 0.017)],
+    &[("3,650", 0.639, 0.205, 0.027, 0.019)],
+    &[("PLAYER_BRAVO#0002", 0.160, 0.249, 0.092, 0.013)],
+    &[("13", 0.397, 0.247, 0.010, 0.015), ("5", 0.421, 0.247, 0.005, 0.015)],
+    &[("2", 0.446, 0.247, 0.005, 0.015)],
+    &[("2", 0.468, 0.247, 0.005, 0.015), ("3", 0.488, 0.247, 0.005, 0.015)],
+    &[("450", 0.583, 0.246, 0.018, 0.018)],
+    &[("10,510", 0.518, 0.247, 0.030, 0.017)],
+    &[("4,650", 0.640, 0.247, 0.026, 0.017)],
+    &[("THE", 0.066, 0.263, 0.015, 0.014), ("JET", 0.078, 0.263, 0.013, 0.014), ("SETTERS", 0.091, 0.263, 0.027, 0.014)],
+    &[("$50,000", 0.070, 0.289, 0.039, 0.017)],
+    &[("VS", 0.347, 0.343, 0.012, 0.024)],
+    &[("5", 0.400, 0.411, 0.003, 0.013)],
+    &[("O", 0.423, 0.410, 0.004, 0.015)],
+    &[("9", 0.445, 0.410, 0.004, 0.015)],
+    &[("4", 0.491, 0.410, 0.004, 0.015)],
+    &[("H", 0.144, 0.412, 0.006, 0.014), ("PLAYER_CHARLIE#0003", 0.162, 0.412, 0.084, 0.014)],
+    &[("3", 0.468, 0.410, 0.005, 0.017)],
+    &[("2,998", 0.519, 0.410, 0.028, 0.017)],
+    &[("453", 0.583, 0.409, 0.019, 0.019)],
+    &[("1,450", 0.638, 0.410, 0.028, 0.018)],
+    &[("II", 0.092, 0.414, 0.013, 0.022)],
+    &[("0", 0.400, 0.453, 0.003, 0.011)],
+    &[("8", 0.445, 0.450, 0.005, 0.017)],
+    &[("M", 0.145, 0.453, 0.004, 0.013)],
+    &[("PLAYER_DELTA#0004", 0.160, 0.453, 0.101, 0.013)],
+    &[("4", 0.468, 0.451, 0.004, 0.015)],
+    &[("3", 0.491, 0.450, 0.004, 0.018)],
+    &[("1,583", 0.520, 0.450, 0.030, 0.018)],
+    &[("2,200", 0.638, 0.450, 0.030, 0.018)],
+    &[("5", 0.423, 0.451, 0.005, 0.017)],
+    &[("4,212", 0.582, 0.451, 0.026, 0.017)],
+    &[("C", 0.034, 0.453, 0.003, 0.015)],
+    &[("THE", 0.066, 0.466, 0.015, 0.014), ("LIVE", 0.079, 0.466, 0.017, 0.014), ("WIRES", 0.095, 0.466, 0.023, 0.014)],
+    &[("330H", 0.161, 0.492, 0.020, 0.014), ("PLAYER_ECHO", 0.185, 0.492, 0.067, 0.014), ("#0005", 0.253, 0.492, 0.030, 0.014)],
+    &[("11", 0.444, 0.492, 0.010, 0.015)],
+    &[("0", 0.468, 0.492, 0.004, 0.015)],
+    &[("1,009", 0.521, 0.492, 0.028, 0.017)],
+    &[("151", 0.585, 0.490, 0.017, 0.019)],
+    &[("1,950", 0.638, 0.490, 0.028, 0.019)],
+    &[("2", 0.492, 0.491, 0.004, 0.018)],
+    &[("$25,000", 0.070, 0.492, 0.039, 0.018)],
+    &[("WINNERS", 0.448, 0.747, 0.112, 0.043)],
+    &[("TEJETSETTERS", 0.333, 0.817, 0.371, 0.107)],
+    &[("us", 0.425, 0.885, 0.008, 0.013), ("here", 0.433, 0.885, 0.018, 0.013), ("at", 0.451, 0.885, 0.010, 0.013), ("THE", 0.461, 0.885, 0.014, 0.013), ("FINALS,", 0.475, 0.885, 0.030, 0.013), ("thanks", 0.502, 0.885, 0.026, 0.013), ("for", 0.528, 0.885, 0.012, 0.013), ("watching!", 0.540, 0.885, 0.035, 0.013)]
+    ];
+
+    #[test]
+    fn end_banner_is_not_a_player() {
+        let (rows, teams) = parse_roster(&HudProfile::default_profile(), "Player_Bravo", &lines(TOURNAMENT_FULL)).unwrap();
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["PLAYER_ALPHA", "PLAYER_BRAVO", "PLAYER_CHARLIE", "PLAYER_DELTA", "PLAYER_ECHO"]);
+        assert_eq!(teams.len(), 2, "{teams:?}");
+    }
+
+    #[test]
+    fn team_name_without_stats_is_not_a_player() {
+        // The banner at a size that looks like a row (or a team label the
+        // board's left part let through): no stat, an official team name.
+        let mut rows = TOURNAMENT_FULL.to_vec();
+        rows.pop();
+        rows.push(&[("THE", 0.20, 0.80, 0.02, 0.014), ("JET", 0.23, 0.80, 0.02, 0.014), ("SETTERS", 0.26, 0.80, 0.04, 0.014)]);
+        let (rows, _) = parse_roster(&HudProfile::default_profile(), "Player_Bravo", &lines(&rows)).unwrap();
+        assert_eq!(rows.len(), 5, "{:?}", rows.iter().map(|r| &r.name).collect::<Vec<_>>());
+        // A real player whose name starts with THE is kept, with or without a stat.
+        let mut rows = TOURNAMENT_FULL.to_vec();
+        rows.push(&[("PlayerOne", 0.20, 0.80, 0.05, 0.014), ("4", 0.396, 0.80, 0.005, 0.014)]);
+        let (rows, _) = parse_roster(&HudProfile::default_profile(), "Player_Bravo", &lines(&rows)).unwrap();
+        assert!(rows.iter().any(|r| r.name == "PlayerOne"));
+    }
+
+    /// The row-by-row read of the same board, after the second team's crops
+    /// were put on its rows: the row with the tag box has E0 A1 D11.
+    const TOURNAMENT_ROWS: &[&[(&str, f32, f32, f32)]] = &[
+    &[("M", 0.190, 0.196, 0.008), ("PLAYER_ALPHA", 0.204, 0.196, 0.071), ("11", 0.459, 0.196, 0.008), ("5", 0.497, 0.196, 0.008), ("3", 0.534, 0.196, 0.008), ("1", 0.572, 0.196, 0.008), ("8389", 0.679, 0.196, 0.008), ("499", 0.778, 0.196, 0.008), ("3650", 0.878, 0.196, 0.008)],
+    &[("I", 0.190, 0.237, 0.008), ("PLAYER_BRAVO", 0.202, 0.237, 0.062), ("|", 0.218, 0.237, 0.004), ("0", 0.284, 0.237, 0.007), ("9", 0.301, 0.237, 0.007), ("13", 0.459, 0.237, 0.008), ("5", 0.497, 0.237, 0.008), ("7", 0.534, 0.237, 0.008), ("7", 0.572, 0.237, 0.008), ("10", 0.679, 0.237, 0.008), ("510", 0.679, 0.237, 0.008), ("450", 0.778, 0.237, 0.008), ("4", 0.878, 0.237, 0.008), ("650", 0.878, 0.237, 0.008)],
+    &[("W", 0.190, 0.391, 0.008), ("OMOTaK456:311.", 0.204, 0.391, 0.082), ("5", 0.459, 0.391, 0.008), ("n", 0.497, 0.391, 0.008), ("q", 0.534, 0.391, 0.008), ("3", 0.572, 0.391, 0.008), ("7998", 0.679, 0.391, 0.008), ("453", 0.778, 0.391, 0.008), ("1", 0.878, 0.391, 0.008), ("450", 0.878, 0.391, 0.008)],
+    &[("M", 0.190, 0.432, 0.008), ("Pickolasm", 0.204, 0.432, 0.048), ("age", 0.256, 0.432, 0.016), ("0", 0.312, 0.432, 0.005), ("n", 0.459, 0.432, 0.008), ("5", 0.497, 0.432, 0.008), ("8", 0.534, 0.432, 0.008), ("4", 0.572, 0.432, 0.008), ("1", 0.679, 0.432, 0.008), ("583", 0.679, 0.432, 0.008), ("4", 0.778, 0.432, 0.008), ("212", 0.778, 0.432, 0.008), ("2", 0.878, 0.432, 0.008), ("200", 0.878, 0.432, 0.008)],
+    &[("[330H]", 0.203, 0.473, 0.019), ("L", 0.227, 0.473, 0.007), ("PLAYER_ECHO", 0.239, 0.473, 0.057), ("11", 0.316, 0.473, 0.014), ("0", 0.459, 0.473, 0.008), ("1", 0.497, 0.473, 0.008), ("11", 0.534, 0.473, 0.008), ("n", 0.572, 0.473, 0.008), ("1,009", 0.679, 0.473, 0.008), ("151", 0.778, 0.473, 0.008), ("1", 0.878, 0.473, 0.008), ("950", 0.878, 0.473, 0.008)]
+    ];
+
+    #[test]
+    fn tag_box_row_keeps_its_stats() {
+        let ls: Vec<OcrLine> = TOURNAMENT_ROWS
+            .iter()
+            .map(|r| OcrLine::from_words(r.iter().map(|&(t, x, y, w)| OcrWord { text: t.into(), x, y, w, h: 0.014, rgb: None }).collect()))
+            .collect();
+        let rows = parse_rows(&HudProfile::default_profile(), "Player_Alpha", &ls).unwrap();
+        let lucky = rows.last().unwrap();
+        assert_eq!(lucky.tag.as_deref(), Some("330H"));
+        assert_eq!((lucky.stats.elims, lucky.stats.assists, lucky.stats.deaths), (Some(0), Some(1), Some(11)));
+        let pick = &rows[3];
+        assert_eq!((pick.stats.assists, pick.stats.deaths, pick.stats.revives), (Some(5), Some(8), Some(4)));
+    }
 }

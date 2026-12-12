@@ -2,15 +2,22 @@
 //! Media Foundation decodes to NV12, and only the frames that will be read
 //! are turned into BGRA, at the pace the live reader samples the game.
 
+#[cfg(windows)]
 use std::path::Path;
 
+#[cfg(windows)]
 use anyhow::{Context, Result, anyhow};
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::*;
+#[cfg(windows)]
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+#[cfg(windows)]
 use windows::core::{HSTRING, Interface};
 
+#[cfg(windows)]
 use crate::ocr::Image;
 
+#[cfg(windows)]
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 /// Picks frames at a steady pace from a stream whose frame times are
@@ -61,6 +68,7 @@ pub fn nv12_to_bgra(y: &[u8], uv: &[u8], width: usize, height: usize, pitch: usi
     out
 }
 
+#[cfg(windows)]
 pub struct VideoReader {
     reader: IMFSourceReader,
     width: u32,
@@ -71,6 +79,7 @@ pub struct VideoReader {
     pub duration_ms: Option<i64>,
 }
 
+#[cfg(windows)]
 impl VideoReader {
     pub fn open(path: &Path) -> Result<Self> {
         crate::health::mf_start()?;
@@ -189,6 +198,13 @@ impl VideoReader {
         }
     }
 }
+
+/// The platform's decoder: `VideoReader` (the Windows one is Media Foundation).
+#[cfg(target_os = "linux")]
+#[path = "linux/video.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+pub use platform::VideoReader;
 
 #[cfg(test)]
 mod tests {

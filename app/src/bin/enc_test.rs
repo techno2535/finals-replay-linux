@@ -12,6 +12,9 @@
 //!
 //! usage: enc-test <out.mp4> [frames] [ring] [--no-gate] [--hw] [--audio]
 
+// Windows-only tool: everything below is its Windows implementation.
+#[cfg(windows)]
+mod tool {
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Instant;
@@ -30,7 +33,7 @@ fn colour(i: usize) -> [f32; 4] {
     [(i % 30) as f32 / 29.0, ((i / 30) % 10) as f32 / 9.0, 0.5, 1.0]
 }
 
-fn main() -> anyhow::Result<()> {
+pub fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let out = std::path::PathBuf::from(args.get(1).map(String::as_str).unwrap_or("enc_test.mp4"));
     let frames: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(300);
@@ -124,4 +127,16 @@ fn main() -> anyhow::Result<()> {
         println!("  problem: {p}");
     }
     Ok(())
+}
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    tool::main()
+}
+
+#[cfg(not(windows))]
+fn main() -> std::process::ExitCode {
+    eprintln!("enc-test is a Windows-only diagnostic tool.");
+    std::process::ExitCode::FAILURE
 }

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The part of Hyprland's hyprland-toplevel-mapping-v1 we use (BSD-3-Clause,
+     copyright 2025 WhySoBad, from hyprland-protocols): maps a foreign toplevel
+     handle to the compositor's window address. Request order is the wire
+     opcode order. The `toplevel` argument is an object id on the wire; it is declared
+     uint here (same encoding) so this file needs no other protocol's interface. -->
+<protocol name="hyprland_toplevel_mapping_v1">
+  <interface name="hyprland_toplevel_mapping_manager_v1" version="1">
+    <request name="get_window_for_toplevel">
+      <arg name="handle" type="new_id" interface="hyprland_toplevel_window_mapping_handle_v1"/>
+      <arg name="toplevel" type="uint"/>
+    </request>
+    <request name="get_window_for_toplevel_wlr">
+      <arg name="handle" type="new_id" interface="hyprland_toplevel_window_mapping_handle_v1"/>
+      <arg name="toplevel" type="uint"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
+  <interface name="hyprland_toplevel_window_mapping_handle_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <event name="window_address">
+      <arg name="address_hi" type="uint"/>
+      <arg name="address_lo" type="uint"/>
+    </event>
+    <event name="failed"/>
+  </interface>
+</protocol>

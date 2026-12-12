@@ -1,0 +1,20 @@
+#!/bin/sh
+# Key-bound clip command: asks the running Finals Replay to save a clip of the
+# match it is recording (`finals-replay --clip`). If the app doesn't take it
+# (no app, no match being recorded, no answer in time), runs the fallback
+# instead: the command given as arguments, else $FINALS_CLIP_FALLBACK (run by
+# sh). Prints nothing when the app takes the clip.
+#
+#   bind = , F8, exec, finals-replay-clip ~/.local/bin/clip-save
+
+"${FINALS_REPLAY_BIN:-finals-replay}" --clip >/dev/null 2>&1
+status=$?
+[ "$status" -eq 0 ] && exit 0
+
+if [ "$#" -gt 0 ]; then
+    exec "$@"
+fi
+if [ -n "${FINALS_CLIP_FALLBACK:-}" ]; then
+    exec sh -c "$FINALS_CLIP_FALLBACK"
+fi
+exit "$status"

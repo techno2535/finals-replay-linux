@@ -12,19 +12,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(windows)]
 use anyhow::{Result, anyhow};
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use parking_lot::Mutex;
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
     IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
 };
+#[cfg(windows)]
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 
 use crate::audio_mix::{MicTimeline, gain_of, packet_ready};
 use crate::clock;
-use crate::encoder::{AUDIO_BLOCK, AUDIO_CHANNELS, AUDIO_RATE};
+use crate::encoder::{AUDIO_BLOCK, AUDIO_RATE};
+#[cfg(windows)]
+use crate::encoder::AUDIO_CHANNELS;
 
 /// Continuous PCM (s16 stereo 48k) starting at `qpc_100ns`.
 pub struct AudioPacket {
@@ -143,6 +148,7 @@ impl Mixer {
     }
 }
 
+#[cfg(windows)]
 fn spawn_loopback(tx: Sender<AudioPacket>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("audio-loopback".into())
@@ -166,10 +172,12 @@ fn spawn_loopback(tx: Sender<AudioPacket>, stop: Arc<AtomicBool>) -> std::thread
         .expect("spawn audio thread")
 }
 
+#[cfg(windows)]
 fn samples_for(d100ns: i64) -> i64 {
     d100ns * AUDIO_RATE as i64 / 10_000_000
 }
 
+#[cfg(windows)]
 fn pad_silence_to(tx: &Sender<AudioPacket>, cursor: &mut Option<i64>, target: i64) {
     let Some(c) = *cursor else {
         *cursor = Some(target);
@@ -184,6 +192,7 @@ fn pad_silence_to(tx: &Sender<AudioPacket>, cursor: &mut Option<i64>, target: i6
     }
 }
 
+#[cfg(windows)]
 fn run(tx: &Sender<AudioPacket>, stop: &AtomicBool, cursor: &mut Option<i64>) -> Result<()> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -253,6 +262,7 @@ fn run(tx: &Sender<AudioPacket>, stop: &AtomicBool, cursor: &mut Option<i64>) ->
     }
 }
 
+#[cfg(windows)]
 /// Emit a real packet, trimming overlap or padding a gap against the cursor.
 fn push(tx: &Sender<AudioPacket>, cursor: &mut Option<i64>, qpc: i64, mut pcm: Vec<u8>) {
     let c = cursor.unwrap_or(qpc);
@@ -272,3 +282,11 @@ fn push(tx: &Sender<AudioPacket>, cursor: &mut Option<i64>, qpc: i64, mut pcm: V
     *cursor = Some(start + pkt.duration_100ns());
     let _ = tx.try_send(pkt);
 }
+
+/// The platform's system-audio source: `spawn_loopback` feeds `tx` with
+/// continuous packets until `stop` (the Windows one is WASAPI loopback).
+#[cfg(target_os = "linux")]
+#[path = "linux/audio.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+use platform::spawn_loopback;

@@ -1,0 +1,99 @@
+[
+ {
+  "address": "0x55f7841b88a0",
+  "mapped": true,
+  "hidden": false,
+  "visible": true,
+  "acceptsInput": true,
+  "at": [
+   2560,
+   0
+  ],
+  "size": [
+   3440,
+   1440
+  ],
+  "workspace": {
+   "address": "13",
+   "id": 13,
+   "type": "normal",
+   "name": "13"
+  },
+  "floating": true,
+  "monitor": 1,
+  "class": "steam_app_2073850",
+  "title": "The Game",
+  "initialClass": "steam_app_2073850",
+  "initialTitle": "The Game",
+  "pid": 3431363,
+  "xwayland": true,
+  "pinned": false,
+  "pinFullscreened": false,
+  "fullscreen": 0,
+  "fullscreenClient": 0,
+  "fullscreenHandler": "default",
+  "allowedOverFullscreen": true,
+  "grouped": [],
+  "tags": [
+   "game*",
+   "omarchy-titlebar*"
+  ],
+  "swallowing": "0x0",
+  "focusHistoryID": 2,
+  "inhibitingIdle": false,
+  "xdgTag": "",
+  "xdgDescription": "",
+  "contentType": "none",
+  "tearingHint": false,
+  "stableId": "180003d1"
+ },
+ {
+  "address": "0x55f783d22820",
+  "mapped": true,
+  "hidden": false,
+  "visible": true,
+  "acceptsInput": true,
+  "at": [
+   3733,
+   32
+  ],
+  "size": [
+   1156,
+   1402
+  ],
+  "workspace": {
+   "address": "11",
+   "id": 11,
+   "type": "normal",
+   "name": "11"
+  },
+  "floating": false,
+  "monitor": 1,
+  "class": "foot",
+  "title": "shell",
+  "initialClass": "foot",
+  "initialTitle": "shell",
+  "pid": 3418722,
+  "xwayland": false,
+  "pinned": false,
+  "pinFullscreened": false,
+  "fullscreen": 0,
+  "fullscreenClient": 0,
+  "fullscreenHandler": "default",
+  "allowedOverFullscreen": true,
+  "grouped": [],
+  "tags": [
+   "omarchy-titlebar*",
+   "terminal*",
+   "transparent-window*"
+  ],
+  "swallowing": "0x0",
+  "focusHistoryID": 4,
+  "inhibitingIdle": false,
+  "xdgTag": "",
+  "xdgDescription": "",
+  "contentType": "none",
+  "tearingHint": false,
+  "stableId": "18000358"
+ }
+]

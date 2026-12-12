@@ -10,6 +10,9 @@
 //!   fpsmon report <fps.csv> [stages.csv]
 //!       Median FPS, 1% low and frame time, overall or per app test stage.
 
+// Windows-only tool: everything below is its Windows implementation.
+#[cfg(windows)]
+mod tool {
 use std::ffi::c_void;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -265,7 +268,7 @@ fn default_dir() -> std::path::PathBuf {
     s.recordings_dir
 }
 
-fn main() -> Result<()> {
+pub fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let flag = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     if args.get(1).map(String::as_str) == Some("report") {
@@ -306,4 +309,16 @@ mod tests {
         let (m, low, _) = summary(&mut ms).unwrap();
         assert!((m - 100.0).abs() < 0.01 && (low - 20.0).abs() < 0.01);
     }
+}
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    tool::main()
+}
+
+#[cfg(not(windows))]
+fn main() -> std::process::ExitCode {
+    eprintln!("fpsmon is a Windows-only diagnostic tool.");
+    std::process::ExitCode::FAILURE
 }

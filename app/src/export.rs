@@ -4,8 +4,11 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 use anyhow::{Context, Result, anyhow, bail};
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::*;
+#[cfg(windows)]
 use windows::core::HSTRING;
 
 use crate::session::Session;
@@ -13,6 +16,15 @@ use crate::session::Session;
 /// File name for an exported game: mode, map and start time, with anything
 /// Windows won't take in a file name replaced.
 pub fn export_name(s: &Session) -> String {
+    format!("{}.mp4", export_stem(s))
+}
+
+/// The same name for the report picture.
+pub fn report_png_name(s: &Session) -> String {
+    format!("{}.png", export_stem(s))
+}
+
+fn export_stem(s: &Session) -> String {
     let when = chrono::DateTime::from_timestamp_millis(s.started_ms)
         .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H-%M").to_string())
         .unwrap_or_else(|| s.id.clone());
@@ -25,7 +37,36 @@ pub fn export_name(s: &Session) -> String {
     }
     parts.push(when);
     let name: String = parts.join(" - ").chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
-    format!("{}.mp4", name.trim().trim_end_matches('.'))
+    name.trim().trim_end_matches('.').to_string()
+}
+
+/// Write a report picture into the exports folder under a name made here
+/// (the id must be a real session's). Returns the path.
+pub fn save_report_png(store: &crate::store::Store, id: &str, bytes: &[u8]) -> Result<String, String> {
+    if id.is_empty() || id != crate::store::sanitize_id(id) {
+        return Err("Unknown game.".into());
+    }
+    check_report_png(bytes).map_err(|e| e.to_string())?;
+    let s = store.load_session(id).map_err(|_| "Unknown game.".to_string())?;
+    let dir = store.root.join("exports");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let out = unique_path(&dir, &report_png_name(&s));
+    crate::store::write_atomic(&out, bytes).map_err(|e| e.to_string())?;
+    Ok(out.to_string_lossy().into_owned())
+}
+
+/// Biggest report picture accepted from the window (a real one is well under 1 MB).
+pub const MAX_REPORT_PNG: usize = 20 * 1024 * 1024;
+
+/// The window sends the picture's bytes: only a PNG of sane size is written.
+pub fn check_report_png(bytes: &[u8]) -> Result<(), &'static str> {
+    if bytes.len() > MAX_REPORT_PNG {
+        return Err("The picture is too large.");
+    }
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("That isn't a PNG picture.");
+    }
+    Ok(())
 }
 
 /// A path in `dir` for `name` that doesn't exist yet ("x.mp4", "x (2).mp4", ...).
@@ -44,9 +85,12 @@ pub fn shifted(ts: i64, chunk_base: i64, offset: i64) -> i64 {
     (ts - chunk_base).max(0) + offset
 }
 
+#[cfg(windows)]
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+#[cfg(windows)]
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 
+#[cfg(windows)]
 fn open(path: &Path) -> Result<IMFSourceReader> {
     unsafe {
         let mut attrs: Option<IMFAttributes> = None;
@@ -56,6 +100,7 @@ fn open(path: &Path) -> Result<IMFSourceReader> {
     }
 }
 
+#[cfg(windows)]
 fn blob(t: &IMFMediaType, key: &windows::core::GUID) -> Vec<u8> {
     unsafe {
         let n = t.GetBlobSize(key).unwrap_or(0) as usize;
@@ -67,6 +112,7 @@ fn blob(t: &IMFMediaType, key: &windows::core::GUID) -> Vec<u8> {
     }
 }
 
+#[cfg(windows)]
 /// Merges `chunks` (in order) into `out`. `progress` gets 0..1 as input bytes
 /// are copied; `cancel` stops early (the partial file is removed).
 pub fn merge_chunks(chunks: &[PathBuf], out: &Path, progress: &mut dyn FnMut(f32), cancel: &dyn Fn() -> bool) -> Result<()> {
@@ -160,6 +206,14 @@ pub fn merge_chunks(chunks: &[PathBuf], out: &Path, progress: &mut dyn FnMut(f32
     }
 }
 
+/// The platform's muxer: `merge_chunks` (the Windows one copies samples through
+/// Media Foundation).
+#[cfg(target_os = "linux")]
+#[path = "linux/export.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+pub use platform::{ClipSource, ClipSpan, cut_chunks, merge_chunks};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +233,45 @@ mod tests {
         assert_eq!(unique_path(&dir, "a.mp4"), dir.join("a.mp4"));
         std::fs::write(dir.join("a.mp4"), b"").unwrap();
         assert_eq!(unique_path(&dir, "a.mp4"), dir.join("a (2).mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_pictures_are_checked() {
+        let mut s = Session::new(0, "P");
+        s.mode = Some("Ranked".into());
+        assert!(report_png_name(&s).starts_with("Ranked - ") && report_png_name(&s).ends_with(".png"));
+        assert!(export_name(&s).ends_with(".mp4"));
+        let mut ok = b"\x89PNG\r\n\x1a\n".to_vec();
+        ok.extend_from_slice(&[0; 32]);
+        assert!(check_report_png(&ok).is_ok());
+        assert!(check_report_png(b"").is_err());
+        assert!(check_report_png(b"GIF89a and more bytes").is_err());
+        assert!(check_report_png(b"\x89PNG\r\n\x1a").is_err());
+        ok.resize(MAX_REPORT_PNG + 1, 0);
+        assert!(check_report_png(&ok).is_err());
+    }
+
+    #[test]
+    fn saves_only_valid_pictures_for_real_sessions() {
+        let dir = std::env::temp_dir().join(format!("fr-report-png-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::store::Store::new(&dir).unwrap();
+        let s = Session::new(1_000, "P");
+        store.save_session(&s).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[1, 2, 3]);
+
+        let path = save_report_png(&store, &s.id, &png).unwrap();
+        assert!(path.ends_with(".png") && Path::new(&path).starts_with(dir.join("exports")));
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        // A second save doesn't overwrite the first.
+        assert_ne!(save_report_png(&store, &s.id, &png).unwrap(), path);
+
+        assert!(save_report_png(&store, "", &png).is_err());
+        assert!(save_report_png(&store, "../x", &png).is_err());
+        assert!(save_report_png(&store, "nope", &png).is_err());
+        assert!(save_report_png(&store, &s.id, b"not a png").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

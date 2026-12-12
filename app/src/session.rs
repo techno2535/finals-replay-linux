@@ -26,6 +26,9 @@ pub enum EventKind {
     RoundEnd,
     Scoreboard,
     Bookmark,
+    /// A clip saved with `finals-replay --clip`: `detail` is the clip's id,
+    /// `range_start_ms`..`t_ms` the footage it holds.
+    Clip,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +164,9 @@ pub struct Session {
     pub chunks: Vec<ChunkRef>,
     #[serde(default)]
     pub footage_deleted: bool,
+    /// The footage was deleted by hand (not by the storage limit).
+    #[serde(default)]
+    pub footage_deleted_by_user: bool,
     /// Version of the footage alignment applied to this report (0 = none).
     #[serde(default)]
     pub aligned: u32,
@@ -184,6 +190,9 @@ pub struct Session {
     /// Ranked Score details, for ranked games.
     #[serde(default)]
     pub ranked: Option<crate::ranked::Ranked>,
+    /// The team's scorecard: the TEAM PERFORMANCE tab, or the scoreboards.
+    #[serde(default)]
+    pub team: Option<crate::team::TeamScore>,
     /// Version of the processing logic this report was last rebuilt with.
     /// Older reports are rebuilt automatically when the app starts, so every
     /// fix to the logic also repairs games already saved.
@@ -217,6 +226,7 @@ impl Session {
             matches: Vec::new(),
             chunks: Vec::new(),
             footage_deleted: false,
+            footage_deleted_by_user: false,
             aligned: 0,
             art: 0,
             results: 0,
@@ -226,6 +236,7 @@ impl Session {
             team_colours: Default::default(),
             map: None,
             ranked: None,
+            team: None,
             logic: LOGIC_VERSION,
             clock_marks: Vec::new(),
         }
@@ -239,6 +250,22 @@ impl Session {
     pub fn footage_window(&self) -> (i64, i64) {
         let end = self.ended_ms.unwrap_or(i64::MAX / 2);
         (self.started_ms - 30_000, end + 15_000)
+    }
+
+    /// Your team's name, as the lobby found it.
+    fn own_team_name(&self) -> Option<String> {
+        self.matches.iter().rev().flat_map(|m| m.lobby.teams.iter()).find(|t| t.own).and_then(|t| t.name.clone())
+    }
+
+    /// Work the team seeds out from the labels read so far (`ranked.seed`,
+    /// `teams` and `team_seeds`). Nothing is cleared when nothing was read.
+    pub fn resolve_seeds(&mut self) {
+        let own = self.own_team_name();
+        let Some(r) = self.ranked.as_mut().filter(|r| !r.seed_reads.is_empty()) else { return };
+        let res = crate::seeds::resolve(&r.seed_reads, own.as_deref());
+        r.seed = res.own_seed;
+        r.teams = res.teams;
+        r.team_seeds = res.team_seeds;
     }
 
     pub fn recompute(&mut self) {
@@ -304,7 +331,7 @@ impl Session {
                 }
             }
             r.reconcile();
-        } else if self.ranked.as_ref().is_some_and(|r| r.table.is_empty() && r.placement_read.is_none() && r.rs_before.is_none() && r.rs_after_read.is_none()) {
+        } else if self.ranked.as_ref().is_some_and(|r| r.table.is_empty() && r.placement_read.is_none() && r.rs_before.is_none() && r.rs_after_read.is_none() && !(self.mode.is_none() && !r.seed_reads.is_empty())) {
             // Taken for ranked from a menu reading, but it wasn't.
             self.ranked = None;
         }
@@ -326,6 +353,7 @@ impl Session {
             own_row_from_stats(m);
         }
         self.unify_players();
+        self.resolve_seeds();
         // The mode is read from the loading screen or the results screens;
         // when both were missed, a single round with three teams can only be
         // Quick Cash (Bank It and tournaments have four, others two).
@@ -367,6 +395,7 @@ impl Session {
         // Cash is per round; the session figure is the last round's team cash.
         t.team_cash = self.matches.iter().rev().find_map(|m| m.stats.team_cash);
         self.totals = t;
+        crate::team::refresh(self);
     }
 
     /// Where your team finished the ranked round it went out in, by cash:
@@ -597,6 +626,11 @@ pub struct SessionManager {
     pending_private: Option<i64>,
     /// Ranked RS table seen on the intro screen before the session started.
     pending_ranked_table: Option<(Vec<Option<i32>>, Option<String>, i64)>,
+    /// Team seed reads from before the session started.
+    pending_seeds: Vec<(i64, Vec<crate::seeds::SeedRead>)>,
+    /// Own-RS reads from before the session started (the first scoreboard
+    /// can show before the first round's HUD does).
+    pending_rs: Vec<(i64, i32)>,
     pending_map: Option<(String, i64)>,
     /// The session's mode was read during the match (not carried over from
     /// a menu before it).
@@ -630,6 +664,8 @@ impl SessionManager {
             pending_mode: None,
             pending_private: None,
             pending_ranked_table: None,
+            pending_seeds: Vec::new(),
+            pending_rs: Vec::new(),
             pending_map: None,
             mode_in_match: false,
             finalize_at: None,
@@ -677,6 +713,18 @@ impl SessionManager {
                     let r = s.ranked.get_or_insert_with(Default::default);
                     r.table = table;
                     r.skill_spread = skill;
+                }
+            }
+            for (pt, reads) in std::mem::take(&mut self.pending_seeds) {
+                // Not the last game's recap, still on screen after it ended.
+                if t - pt < 5 * 60_000 && pt > self.last_finalized {
+                    apply_seeds(&mut s, &reads);
+                }
+            }
+            let rs_reads = std::mem::take(&mut self.pending_rs);
+            for (pt, rs) in rs_reads {
+                if t - pt < 5 * 60_000 && pt > self.last_finalized {
+                    s.ranked.get_or_insert_with(Default::default).add_rs_before_read(rs);
                 }
             }
             self.session = Some(s);
@@ -770,11 +818,14 @@ impl SessionManager {
 
     /// Scoreboard/roster reads: after a round ends (results screen, between
     /// rounds) they still describe that round, so they never start a new one.
-    fn match_for_read(&mut self, t: i64, out: &mut Vec<Action>) -> usize {
+    /// `stats`: the player's numbers on the read. A board that restarts from
+    /// zero is the next round's, read
+    /// before its first event, not the finished round's results.
+    fn match_for_read(&mut self, t: i64, stats: Option<&ScoreRow>, out: &mut Vec<Action>) -> usize {
         if self.phase != Phase::InMatch {
             if let Some(s) = &self.session {
                 if let Some((i, m)) = s.matches.iter().enumerate().last() {
-                    if m.ended_ms.map(|e| t >= e && t - e < 120_000).unwrap_or(false) {
+                    if m.ended_ms.map(|e| t >= e && t - e < 120_000).unwrap_or(false) && !stats.is_some_and(|r| restarts_below(m, r)) {
                         return i;
                     }
                 }
@@ -933,7 +984,7 @@ impl SessionManager {
             }
             Signal::Scoreboard { t, row } => {
                 if self.session.is_some() || self.phase == Phase::InMatch {
-                    let i = self.match_for_read(*t, &mut out);
+                    let i = self.match_for_read(*t, Some(row), &mut out);
                     let s = self.session.as_mut().unwrap();
                     s.matches[i].scoreboards.push(ScoreSnapshot { t_ms: *t, row: row.clone(), rejected: false, final_screen: false });
                     s.matches[i].scoreboards.sort_by_key(|x| x.t_ms);
@@ -960,7 +1011,8 @@ impl SessionManager {
             }
             Signal::Roster { t, rows, teams } => {
                 if self.session.is_some() || self.phase == Phase::InMatch {
-                    let i = self.match_for_read(*t, &mut out);
+                    let own = rows.iter().find(|r| r.own).map(|r| &r.stats);
+                    let i = self.match_for_read(*t, own, &mut out);
                     let s = self.session.as_mut().unwrap();
                     s.matches[i].roster_reads.push(RosterRead { t_ms: *t, rows: rows.clone(), teams: teams.clone() });
                 }
@@ -1069,18 +1121,46 @@ impl SessionManager {
                     None => self.pending_ranked_table = Some((table.clone(), skill.clone(), *t)),
                 }
             }
-            Signal::PlayerRs { rs, .. } => {
+            Signal::PlayerRs { t, rs } => {
                 // The RS on the scoreboard is the RS going into the tournament.
-                if let Some(s) = self.session.as_mut() {
-                    let r = s.ranked.get_or_insert_with(Default::default);
-                    r.add_rs_before_read(*rs);
-                    s.recompute();
+                match self.session.as_mut() {
+                    Some(s) => {
+                        let r = s.ranked.get_or_insert_with(Default::default);
+                        r.add_rs_before_read(*rs);
+                        s.recompute();
+                    }
+                    // Read before the session opened (the lobby's scoreboard):
+                    // it's still this game's RS going in.
+                    None => {
+                        self.pending_rs.retain(|(pt, _)| t - pt < 5 * 60_000);
+                        if self.pending_rs.len() < 200 {
+                            self.pending_rs.push((*t, *rs));
+                        }
+                    }
                 }
             }
             Signal::MenuRs { .. } => {}
+            Signal::TeamSeeds { t, reads } => match self.session.as_mut() {
+                Some(s) => {
+                    apply_seeds(s, reads);
+                }
+                // The first bracket shows before the first round's HUD: keep
+                // it for the session that's about to start.
+                None => {
+                    self.pending_seeds.retain(|(pt, _)| t - pt < 5 * 60_000);
+                    if self.pending_seeds.len() < 200 {
+                        self.pending_seeds.push((*t, reads.clone()));
+                    }
+                }
+            },
             Signal::RsUpdate { .. } => {
                 if let Some(s) = self.session.as_mut() {
                     apply_rs_update(s, sig);
+                }
+            }
+            Signal::TeamCards { cards, .. } => {
+                if let Some(s) = self.session.as_mut() {
+                    crate::team::apply(s, cards);
                 }
             }
             Signal::FinalStats { .. } | Signal::FinalBoard { .. } => {
@@ -1368,6 +1448,14 @@ fn own_row_from_stats(m: &mut Match) {
 /// Readings of one elim this far apart can still be one killfeed row.
 const ELIM_REREAD_MS: i64 = 8_000;
 
+/// Is this an all-zero board after a round that had counts (the next
+/// round's first read)? A lone low misread is left with the round: it would
+/// otherwise open a round of its own.
+fn restarts_below(m: &Match, row: &ScoreRow) -> bool {
+    let core = ["elims", "assists", "deaths", "revives"];
+    core.iter().all(|k| row.get(k) == Some(0)) && core.iter().any(|k| m.scoreboards.iter().any(|b| !b.rejected && b.row.get(k).is_some_and(|v| v > 0)))
+}
+
 fn reconcile_with_killfeed(m: &mut Match, next_id: &mut u32, player_name: &str) {
     use crate::text::name_similarity;
     for e in &mut m.events {
@@ -1585,6 +1673,42 @@ mod tests {
     }
 
     #[test]
+    fn rs_read_before_the_session_opens_counts_as_its_start() {
+        // Real case (2026-12-11): the scoreboard's RS was read 14 s before
+        // the first round's HUD opened the session.
+        let mut m = sm();
+        m.on_signal(&Signal::PlayerRs { t: 1_000, rs: 34_397 });
+        m.on_signal(&Signal::Mode { t: 2_000, name: "Ranked".into(), tournament: true });
+        hud(&mut m, 15_000, 400_000);
+        m.on_signal(&Signal::RsUpdate { t: 410_000, base: Some(178), perf: Some(31), rs: Some(34_397), loss: None });
+        let s = m.finalize(420_000, FinalizeReason::GameClosed).unwrap();
+        let r = s.ranked.unwrap();
+        assert_eq!((r.rs_before, r.start()), (Some(34_397), Some(34_397)));
+        assert_eq!((r.total, r.rs_after), (Some(209), Some(34_606)));
+    }
+
+    #[test]
+    fn zero_board_after_a_round_belongs_to_the_next_round() {
+        // Real case (2026-12-10): the next round's opening 0/0 board is read
+        // before its first event, within 120 s of the last round's end.
+        let board = |e: i64| ScoreRow { elims: Some(e), assists: Some(0), deaths: Some(0), revives: Some(0), ..Default::default() };
+        let mut m = sm();
+        m.on_signal(&Signal::Mode { t: 0, name: "Ranked".into(), tournament: true });
+        m.on_signal(&Signal::RoundBanner { t: 10_000, label: "Round 1".into(), number: Some(1) });
+        hud(&mut m, 20_000, 600_000);
+        m.on_signal(&Signal::Scoreboard { t: 500_000, row: board(3) });
+        m.on_signal(&Signal::MatchEnd { t: 605_000, kind: EndKind::Advance, text: "QUALIFIED".into() });
+        // The round's own results board stays with it.
+        m.on_signal(&Signal::Scoreboard { t: 620_000, row: board(3) });
+        m.on_signal(&Signal::RoundBanner { t: 650_000, label: "Round 2".into(), number: Some(2) });
+        m.on_signal(&Signal::Scoreboard { t: 700_000, row: board(0) });
+        let s = m.finalize(800_000, FinalizeReason::BackToMenu).unwrap();
+        assert_eq!(s.matches.len(), 2);
+        assert_eq!(s.matches[0].scoreboards.len(), 2);
+        assert_eq!(s.matches[1].scoreboards.len(), 1);
+    }
+
+    #[test]
     fn tournament_three_rounds_one_session() {
         let mut m = sm();
         m.on_signal(&Signal::Mode { t: 0, name: "Ranked".into(), tournament: true });
@@ -1763,7 +1887,7 @@ mod tests {
         s.recompute();
         assert_eq!(s.ranked.as_ref().unwrap().table[3], None);
         apply_placement(&mut s, 1);
-        assert!(apply_rs_update(&mut s, &Signal::RsUpdate { t: 2_095_000, base: Some(1_194), perf: Some(32), rs: Some(28_499) }));
+        assert!(apply_rs_update(&mut s, &Signal::RsUpdate { t: 2_095_000, base: Some(1_194), perf: Some(32), rs: Some(28_499), loss: None }));
         let r = s.ranked.as_ref().unwrap();
         assert_eq!((r.placement, r.total, r.rs_after), (Some(1), Some(1_226), Some(28_499)));
         assert_eq!((s.result, s.matches[0].end_kind), (Some(EndKind::Victory), Some(EndKind::Victory)));
@@ -2531,16 +2655,33 @@ pub fn apply_final(s: &mut Session, sig: &Signal) -> bool {
 /// The post-tournament RS update, for a ranked game: its figures stand as
 /// read (the new RS only once settled). False if it doesn't fit `s`.
 pub fn apply_rs_update(s: &mut Session, sig: &Signal) -> bool {
-    let Signal::RsUpdate { base, perf, rs, .. } = sig else { return false };
+    let Signal::RsUpdate { base, perf, rs, loss, .. } = sig else { return false };
     let ranked = s.ranked.is_some() || s.mode.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains("ranked"));
     if !ranked {
         return false;
     }
     let r = s.ranked.get_or_insert_with(Default::default);
+    if base.is_some() {
+        r.base_loss = *loss;
+    }
     r.base_read = base.or(r.base_read);
     r.perf_read = perf.or(r.perf_read);
     r.rs_after_read = rs.or(r.rs_after_read);
     s.recompute();
+    true
+}
+
+/// Team seed reads from one frame, onto a ranked game. False if it isn't one.
+pub fn apply_seeds(s: &mut Session, reads: &[crate::seeds::SeedRead]) -> bool {
+    // The mode isn't always read yet when the first bracket shows; a report
+    // that turns out not to be ranked drops the reads when it's worked out.
+    let ranked = s.ranked.is_some() || s.mode.as_deref().is_none_or(|m| m.to_ascii_lowercase().contains("ranked"));
+    if !ranked || s.private {
+        return false;
+    }
+    let r = s.ranked.get_or_insert_with(Default::default);
+    crate::seeds::add_reads(&mut r.seed_reads, reads);
+    s.resolve_seeds();
     true
 }
 

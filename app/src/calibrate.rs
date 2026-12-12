@@ -147,9 +147,14 @@ pub fn recalibrate(m: &mut Match) {
                 }
                 if markers {
                     for _ in 0..(delta - n) {
+                        // A read on the results screens, after the round ended,
+                        // still counts for the round: the event happened in
+                        // it, no later than its end.
+                        let range_start = prev_t.max(start);
+                        let at = m.ended_ms.map_or(*t, |e| (*t).min(e)).max(range_start);
                         inferred.push(Event {
                             id: next_id,
-                            t_ms: *t,
+                            t_ms: at,
                             kind,
                             detail: Some("Missed by screen detection; the scoreboard shows it happened in this window".into()),
                             raw_detail: None,
@@ -157,7 +162,7 @@ pub fn recalibrate(m: &mut Match) {
                             source: Source::Scoreboard,
                             confidence: 0.5,
                             status: EventStatus::Inferred,
-                            range_start_ms: Some(prev_t.max(start)),
+                            range_start_ms: Some(range_start),
                             user_locked: false,
                             user_who: None,
                         });
@@ -283,6 +288,24 @@ mod tests {
         assert_eq!(inferred.len(), 2);
         assert_eq!(inferred[0].range_start_ms, Some(0));
         assert_eq!(m.events[0].status, EventStatus::Confirmed);
+    }
+
+    #[test]
+    fn inferred_event_is_stamped_inside_the_round() {
+        // Real case (2026-12-10, final round): the last board read is on the
+        // results screens 53 s after the round ended; the missed death was
+        // stamped there, after the round's end.
+        let mut m = mk(vec![ev(1, 10_000, EventKind::Death, 0.7)], vec![sb(60_000, 0, 1), sb(200_000, 0, 2)]);
+        m.ended_ms = Some(120_000);
+        m.scoreboards[1].final_screen = true;
+        recalibrate(&mut m);
+        let inferred: Vec<_> = m.events.iter().filter(|e| e.status == EventStatus::Inferred).collect();
+        assert_eq!(inferred.len(), 1);
+        assert_eq!((inferred[0].t_ms, inferred[0].range_start_ms), (120_000, Some(60_000)));
+        // A read inside the round keeps its own time.
+        let mut m = mk(vec![ev(1, 10_000, EventKind::Death, 0.7)], vec![sb(60_000, 0, 2)]);
+        recalibrate(&mut m);
+        assert_eq!(m.events.iter().find(|e| e.status == EventStatus::Inferred).map(|e| e.t_ms), Some(60_000));
     }
 
     #[test]
