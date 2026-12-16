@@ -77,4 +77,9 @@ assert.deepStrictEqual([...odd.rows[2].best].sort(), ["combat", "deaths", "objec
 const gap = R.model({ ...session, team: { source: "summary", cards: [card("A", false, [500, 1, 1, 1, 1, 1, 1, 1], ["combat"]), card("B", false, [900, 1, 1, 1, 1, 1, 1, 1], ["combat"]), card("C", false, [null, 1, 1, 1, 1, 1, 1, 1], ["combat"])] } }).team;
 assert.deepStrictEqual(gap.rows.map((r) => r.best.has("combat")), [false, true, true]);
 assert.strictEqual(R.model({ ...session, team: { source: "summary", cards: [card("Solo", true, [5, 5, 5, 5, 5, 5, 5, 5], ["combat"])] } }).team.rows[0].best.size, 0);
+// The Discord message: mode, map, placement and RS change on one line.
+const line = R.discordLine(session);
+assert.ok(line.startsWith("Ranked Cashout · Monaco · 5th–6th place · ") && line.includes(" → ") && line.endsWith("RS (−50)"), line);
+assert.strictEqual(R.discordLine({ ...session, ranked: null, map: null, mode: "Quick Cash", result: "victory", tournament: false }), "Quick Cash · Won");
+assert.ok(R.discordLine({ ...session, ranked: { total: 80 } }).endsWith(" · +80 RS"));
 console.log("report-export: ok");

@@ -126,6 +126,15 @@ const ReportExport = (() => {
     return lines.join("\n");
   }
 
+  // The message a Discord post carries with the picture: mode, map, placement
+  // and the RS change, on one line.
+  function discordLine(s) {
+    const m = model(s);
+    const parts = [m.mode, m.map, m.result];
+    if (m.rs) parts.push(m.rs.before != null && m.rs.after != null ? `${m.rs.before.toLocaleString()} → ${m.rs.after.toLocaleString()} RS (${signed(m.rs.change)})` : `${signed(m.rs.change)} RS`);
+    return parts.filter(Boolean).join(" · ");
+  }
+
   // ---- the picture
   const W = 960, PAD = 36, SCALE = 2;
   const TEAM_ROW = 30, TEAM_CARD_H = 64 + 8 * TEAM_ROW + 8, TEAM_TOTAL_H = 84;
@@ -229,7 +238,7 @@ const ReportExport = (() => {
     return new Promise((resolve, reject) => cv.toBlob((b) => (b ? resolve(b) : reject(new Error("couldn't draw the picture"))), "image/png"));
   }
 
-  return { model, summaryText, drawReportPng, signed, placeShort, TEAM_COLS };
+  return { model, summaryText, discordLine, drawReportPng, signed, placeShort, TEAM_COLS };
 })();
 
 if (typeof module !== "undefined") module.exports = ReportExport;

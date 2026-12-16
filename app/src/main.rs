@@ -211,6 +211,9 @@ fn mic_test_level(state: State<AppState>) -> Option<f32> {
 #[tauri::command]
 fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> Result<Settings, String> {
     let s = settings.sanitized();
+    if !s.discord_webhook.is_empty() {
+        finals_core::discord::validate_webhook(&s.discord_webhook)?;
+    }
     std::fs::create_dir_all(&s.recordings_dir).map_err(|e| format!("Recordings folder: {e}"))?;
     s.save().map_err(|e| e.to_string())?;
     if let Err(e) = finals_core::autostart::apply(s.start_with_windows) {
@@ -219,6 +222,10 @@ fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> 
     let _ = app.asset_protocol_scope().allow_directory(&s.recordings_dir, true);
     *state.settings.lock() = s.clone();
     let _ = state.engine.tx.send(Command::SettingsChanged(s.clone()));
+    if s.discord_webhook.is_empty() || !s.discord_auto {
+        // Nothing posts by itself any more: games still waiting are dropped.
+        finals_core::discord::clear_pending();
+    }
     Ok(s)
 }
 
@@ -300,6 +307,65 @@ fn save_report_png(state: State<AppState>, request: tauri::ipc::Request<'_>) -> 
         return Err("No picture was sent.".into());
     };
     finals_core::export::save_report_png(&state.store()?, &id, bytes)
+}
+
+/// Posts a report picture (PNG bytes as the body; the session id and a
+/// percent-encoded message in headers) to the Discord webhook. Used by the
+/// "Send to Discord" button and by the automatic posts the window draws. A
+/// success is recorded in the ledger. Runs off the main thread.
+#[tauri::command]
+async fn post_discord(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let header = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    let (id, content) = (header("x-session-id"), finals_core::discord::percent_decode(&header("x-content")));
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("No picture was sent.".into());
+    };
+    let bytes = bytes.clone();
+    {
+        let store = state.store()?;
+        if store.load_session(&id).is_err() {
+            return Err("That game has no report.".into());
+        }
+    }
+    let webhook = state.settings.lock().discord_webhook.clone();
+    if webhook.is_empty() {
+        return Err("Set a Discord webhook in Settings first.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || finals_core::discord::post_report(&webhook, &id, &content, &bytes)).await.map_err(|e| e.to_string())?
+}
+
+/// The settings page's test button: a short text message. Tests the address
+/// as typed (`webhook`), or the saved one.
+#[tauri::command]
+async fn test_discord(state: State<'_, AppState>, webhook: Option<String>) -> Result<(), String> {
+    let webhook = webhook.filter(|w| !w.trim().is_empty()).unwrap_or_else(|| state.settings.lock().discord_webhook.clone());
+    if webhook.trim().is_empty() {
+        return Err("Paste a Discord webhook address first.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || finals_core::discord::post_text(&webhook, "Finals Replay is connected. Ranked games will post here.")).await.map_err(|e| e.to_string())?
+}
+
+/// Games waiting to be posted automatically that the window hasn't been given
+/// in this run. Empty unless a webhook is set and automatic posting is on.
+#[tauri::command]
+fn discord_take_pending(state: State<AppState>) -> Result<Vec<String>, String> {
+    {
+        let s = state.settings.lock();
+        if s.discord_webhook.trim().is_empty() || !s.discord_auto {
+            return Ok(Vec::new());
+        }
+    }
+    let store = state.store()?;
+    let ids = finals_core::discord::take_pending();
+    let (keep, gone): (Vec<String>, Vec<String>) = ids.into_iter().partition(|id| store.load_session(id).is_ok());
+    finals_core::discord::drop_pending(&gone);
+    Ok(keep)
+}
+
+/// Whether each game's picture has been sent to Discord.
+#[tauri::command]
+fn discord_posted(ids: Vec<String>) -> Vec<String> {
+    ids.into_iter().filter(|id| finals_core::discord::is_posted(id)).collect()
 }
 
 /// The game the window should open on, if it was created to show one.
@@ -445,7 +511,7 @@ fn set_event_who(state: State<AppState>, session_id: String, event_id: u32, who:
 /// RS going in and after a ranked game, entered by hand (None clears one).
 /// The ranked games around it are worked out again.
 #[tauri::command]
-fn set_ranked_rs(state: State<AppState>, session_id: String, before: Option<i32>, after: Option<i32>) -> Result<SessionView, String> {
+fn set_ranked_rs(app: AppHandle, state: State<AppState>, session_id: String, before: Option<i32>, after: Option<i32>) -> Result<SessionView, String> {
     let store = state.store()?;
     let mut s = store.load_session(&session_id).map_err(|e| e.to_string())?;
     let ok = |v: Option<i32>| v.filter(|x| (0..=200_000).contains(x));
@@ -454,7 +520,10 @@ fn set_ranked_rs(state: State<AppState>, session_id: String, before: Option<i32>
     r.rs_after_manual = ok(after);
     r.reconcile();
     store.save_session(&s).map_err(|e| e.to_string())?;
-    store.heal_ranked();
+    // Healing can change the neighbouring games' RS too: tell the window.
+    for id in store.heal_ranked().into_iter().filter(|id| *id != session_id) {
+        let _ = app.emit("session-updated", id);
+    }
     let s = store.load_session(&session_id).map_err(|e| e.to_string())?;
     Ok(session_view(&store, s, live_id(&state).as_deref()))
 }
@@ -765,6 +834,21 @@ fn show_main(app: &AppHandle) -> bool {
     false
 }
 
+/// Makes sure the main window exists so its page is loaded, without showing
+/// or focusing it (the app started in the tray, and a window popping up over
+/// the game would steal its focus). The page draws and posts the pending
+/// Discord pictures. Runs on the main thread.
+fn ensure_main_hidden(app: &AppHandle) {
+    if app.get_webview_window("main").is_some() {
+        return;
+    }
+    if let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "main") {
+        if let Err(e) = tauri::WebviewWindowBuilder::from_config(app, cfg).and_then(|b| b.visible(false).focused(false).build()) {
+            log::warn!("couldn't load the window for Discord posts: {e}");
+        }
+    }
+}
+
 /// Another launch (Start menu, shortcut) signals the running instance to
 /// show its window, whether or not one exists yet.
 fn listen_for_show(app: AppHandle) {
@@ -915,6 +999,17 @@ fn main() {
                 EngineEvent::ClipsChanged => {
                     let _ = h2.emit("clips-changed", ());
                 }
+                EngineEvent::DiscordPending => {
+                    let h3 = h2.clone();
+                    let _ = h2.run_on_main_thread(move || {
+                        let existed = h3.get_webview_window("main").is_some();
+                        ensure_main_hidden(&h3);
+                        // A page that was just created drains the ledger itself once loaded.
+                        if existed {
+                            let _ = h3.emit("discord-pending", ());
+                        }
+                    });
+                }
             });
             let eng = engine::start(settings.clone(), on_event);
             // `--overhead-test`: run the overhead test as soon as the game is up.
@@ -934,6 +1029,9 @@ fn main() {
             watch_for_updates(handle.clone());
             if !tray_start {
                 show_main(&handle);
+            } else if settings.discord_auto && !settings.discord_webhook.is_empty() && finals_core::discord::has_pending() {
+                // Games left unposted by the last run: load the page (hidden) to send them.
+                ensure_main_hidden(&handle);
             }
 
             // Tray
@@ -988,6 +1086,10 @@ fn main() {
             take_open_game,
             export_game,
             save_report_png,
+            post_discord,
+            test_discord,
+            discord_take_pending,
+            discord_posted,
             get_settings,
             save_settings,
             list_mics,

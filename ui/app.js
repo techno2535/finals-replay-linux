@@ -1187,7 +1187,7 @@ function drawReport(hint) {
       <button class="tab ${tab === "replay" ? "active" : ""}" data-tab="replay">Replay</button>
       <button class="tab ${tab === "stats" ? "active" : ""}" data-tab="stats">Stats</button>
       <span class="tab-ind"></span>
-      ${!view.live ? `<span class="export-grp"><button class="btn small ghost" id="copy-summary">Copy summary</button><button class="btn small ghost" id="save-image">Save image</button>${view.chunks.some((c) => c.exists) ? `<button class="btn small export-btn" id="export-btn" data-id="${esc(s.id)}">${exportLabel(s.id)}</button>` : ""}</span>` : ""}
+      ${!view.live ? `<span class="export-grp"><button class="btn small ghost" id="copy-summary">Copy summary</button><button class="btn small ghost" id="save-image">Save image</button>${state.settings?.discord_webhook ? `<button class="btn small ghost" id="send-discord">Send to Discord</button>` : ""}${view.chunks.some((c) => c.exists) ? `<button class="btn small export-btn" id="export-btn" data-id="${esc(s.id)}">${exportLabel(s.id)}</button>` : ""}</span>` : ""}
     </div>
     <div id="tab-body"></div>
   </div>`;
@@ -1226,6 +1226,19 @@ function drawReport(hint) {
     } catch (e) { toast(`Couldn't save the image: ${esc(e)}`, 10000); }
     img.disabled = false;
   };
+  const dc = $("#send-discord");
+  if (dc) {
+    invoke("discord_posted", { ids: [s.id] }).then((done) => { const b = $("#send-discord"); if (b && done.includes(s.id) && !b.disabled) b.textContent = "Sent to Discord ✓"; }).catch(() => {});
+    dc.onclick = async () => {
+      if (dc.disabled) return;
+      dc.disabled = true; dc.textContent = "Sending…";
+      let ok = false;
+      try { await sendToDiscord(s); ok = true; toast("Sent to Discord."); }
+      catch (e) { toast(`Couldn't send to Discord: ${esc(e)}`, 10000); }
+      const b = $("#send-discord");
+      if (b) { b.disabled = false; b.textContent = ok ? "Sent to Discord ✓" : "Send to Discord"; }
+    };
+  }
   if (tab === "replay") drawReplay(keep, hint); else drawStats();
   if (s.ranked && !view.live) wireRsEditor(s);
   // After: put things back where they were and move them on.
@@ -2187,6 +2200,7 @@ async function renderSettings() {
   const key = (label, sub, forId) => `<${forId ? `label for="${forId}"` : "span"} class="k">${label}${sub ? `<small>${sub}</small>` : ""}</${forId ? "label" : "span"}>`;
   const sec = (id, no, title, body) => `<section class="ssec" id="s-${id}"><div class="ssec-h"><span class="no">${no}</span><h2>${title}</h2></div>${body}</section>`;
   const rf = s.record_filter || "all", vol = s.mic_volume ?? 100;
+  let discordAuto = s.discord_auto !== false;
   const sections = [
     sec("rec", "01", "Recording", `<div class="slist">
       ${row(key("In-game name", "", "f-name"), `<input id="f-name" type="text" placeholder="Name#1234" value="${esc(s.player_name)}"/>`)}
@@ -2213,6 +2227,8 @@ async function renderSettings() {
     </div>`),
     sec("reports", "04", "Reports", `<div class="slist">
       ${row(key("Top 500", "Diamond 1 RS vs. public leaderboard"), sw("f-top500", s.top500 !== false, "Top 500"))}
+      ${row(key("Discord webhook", "Posts the report picture to a channel", "f-discord"), `<input id="f-discord" type="password" autocomplete="off" spellcheck="false" placeholder="https://discord.com/api/webhooks/…" value="${esc(s.discord_webhook || "")}" style="width:260px"/><button class="btn small ghost" id="discord-test">Send test message</button>`)}
+      ${row(key("Discord posting", "Only ranked games post automatically. Any game can be sent from its report"), `<div class="seg" id="f-dauto" role="radiogroup" aria-label="Discord posting">${[[true, "Automatic"], [false, "Manual"]].map(([v, l]) => `<button type="button" data-v="${v}" role="radio" aria-checked="${discordAuto === v}" class="${discordAuto === v ? "active" : ""}">${l}</button>`).join("")}</div>`)}
       ${row(key("Jump lead-in", "", "f-lead"), `<input id="f-lead" class="num-in" type="number" min="0" max="30" step="1" value="${s.lead_in_s ?? 5}"/><span class="unit">s</span>`)}
       ${row(key("Diagnostics captures", "Screenshots and text-recognition logs"), sw("f-diag", s.diagnostics, "Diagnostics captures"))}
     </div>`),
@@ -2246,7 +2262,7 @@ async function renderSettings() {
   const flash = (html, err) => { savedTag.innerHTML = html; savedTag.classList.toggle("err", !!err); savedTag.classList.add("show"); clearTimeout(flash.t); if (!err) flash.t = setTimeout(() => savedTag.classList.remove("show"), 1600); };
   const collect = () => {
     const dev = $("#f-mic-dev");
-    return { ...state.settings, player_name: $("#f-name").value.trim(), quality, storage_cap_gb: Number($("#f-cap").value) || 40, recordings_dir: $("#f-dir").value.trim(), record_audio: $("#f-audio").checked, record_mic: $("#f-mic").checked, mic_device: dev.value, mic_device_name: dev.value ? dev.selectedOptions[0]?.textContent || "" : "", mic_volume: Number($("#f-mic-vol").value), diagnostics: $("#f-diag").checked, close_to_tray: $("#f-tray").checked, start_with_windows: $("#f-startup").checked, check_updates: $("#f-updates") ? $("#f-updates").checked : state.settings.check_updates, top500: $("#f-top500").checked, lead_in_s: Math.max(0, Math.min(30, Number($("#f-lead").value) || 0)), game_process: $("#f-proc").value.trim() || "Discovery*.exe", chunk_seconds: Number($("#f-chunk").value) || 120, clip_seconds: $("#f-clip") ? Math.max(10, Math.min(120, Number($("#f-clip").value) || 30)) : (state.settings.clip_seconds ?? 30), capture_engine: engine, record_filter: recordFilter, record_modes: $$("#f-modes input:checked").map((i) => i.value) };
+    return { ...state.settings, player_name: $("#f-name").value.trim(), quality, storage_cap_gb: Number($("#f-cap").value) || 40, recordings_dir: $("#f-dir").value.trim(), record_audio: $("#f-audio").checked, record_mic: $("#f-mic").checked, mic_device: dev.value, mic_device_name: dev.value ? dev.selectedOptions[0]?.textContent || "" : "", mic_volume: Number($("#f-mic-vol").value), diagnostics: $("#f-diag").checked, close_to_tray: $("#f-tray").checked, start_with_windows: $("#f-startup").checked, check_updates: $("#f-updates") ? $("#f-updates").checked : state.settings.check_updates, top500: $("#f-top500").checked, discord_webhook: $("#f-discord").value.trim(), discord_auto: discordAuto, lead_in_s: Math.max(0, Math.min(30, Number($("#f-lead").value) || 0)), game_process: $("#f-proc").value.trim() || "Discovery*.exe", chunk_seconds: Number($("#f-chunk").value) || 120, clip_seconds: $("#f-clip") ? Math.max(10, Math.min(120, Number($("#f-clip").value) || 30)) : (state.settings.clip_seconds ?? 30), capture_engine: engine, record_filter: recordFilter, record_modes: $$("#f-modes input:checked").map((i) => i.value) };
   };
   // Saves run one at a time, the latest form winning.
   let saving = null, again = false;
@@ -2290,6 +2306,19 @@ async function renderSettings() {
     $("#f-modes").hidden = recordFilter !== "custom";
     save();
   }));
+  $$("#f-dauto button").forEach((b) => (b.onclick = () => {
+    const v = b.dataset.v === "true";
+    if (discordAuto === v) return;
+    discordAuto = v;
+    $$("#f-dauto button").forEach((x) => { x.classList.toggle("active", x === b); x.setAttribute("aria-checked", String(x === b)); });
+    save();
+  }));
+  $("#discord-test").onclick = async () => {
+    const b = $("#discord-test"); b.disabled = true;
+    try { await invoke("test_discord", { webhook: $("#f-discord").value.trim() }); toast("Test message sent. Check your Discord channel."); }
+    catch (e) { toast(`Couldn't send the test message: ${esc(e)}`, 10000); }
+    b.disabled = false;
+  };
   $$("#f-engine button").forEach((b) => (b.onclick = () => {
     if (engine === b.dataset.v) return;
     engine = b.dataset.v;
@@ -2614,6 +2643,62 @@ function paintClips(open = null) {
   }
 }
 
+// ------------------------------------------------------------- ranked refresh
+// A game was saved or changed (a late RS reading, a heal of earlier games):
+// the dashboard's Ranked panel and the ranked page read the history again and
+// redraw in place. Events often come in bursts, so they are folded into one
+// redraw, and the page keeps its scroll position.
+let rankedTimer = null;
+function refreshRanked() {
+  if (rankedTimer) return;
+  rankedTimer = setTimeout(async () => {
+    rankedTimer = null;
+    if (document.hidden) { state.rankedStale = true; return; }
+    state.rankedStale = false;
+    // Nothing to redraw if the history reads the same.
+    const before = JSON.stringify(state.ranked);
+    if (JSON.stringify(await loadRanked()) === before) return;
+    const main = document.querySelector("main"), was = main ? main.scrollTop : 0;
+    if ($("#dash-ranked")) await drawDashRanked();
+    if (location.hash.startsWith("#/ranked") && $(".ranked-page")) { await renderRanked(); if (main) main.scrollTop = was; }
+  }, 400);
+}
+// Draws skipped while tucked away in the tray catch up when the window shows.
+document.addEventListener("visibilitychange", () => { if (!document.hidden && state.rankedStale) refreshRanked(); });
+
+// ------------------------------------------------------------- Discord
+// The report picture, drawn here and posted by the app (the webhook never
+// reaches the page's own network access).
+async function sendToDiscord(s) {
+  const blob = await ReportExport.drawReportPng(s);
+  await invoke("post_discord", new Uint8Array(await blob.arrayBuffer()), { headers: { "x-session-id": s.id, "x-content": encodeURIComponent(ReportExport.discordLine(s)) } });
+}
+// Games the app queued for automatic posting (ranked games whose report is
+// final), now and at startup, one at a time. A failure is toasted when the
+// window is showing; the game stays queued for the next start.
+let discordBusy = false, discordAgain = false;
+async function drainDiscord() {
+  if (discordBusy) { discordAgain = true; return; }
+  discordBusy = true;
+  try {
+    do {
+      discordAgain = false;
+      let ids = [];
+      try { ids = await invoke("discord_take_pending"); } catch { break; }
+      for (const id of ids) {
+        try {
+          const v = await invoke("get_session", { id });
+          await sendToDiscord(v.session);
+          if (!document.hidden) toast("Posted to Discord.");
+        } catch (e) {
+          console.warn("discord post failed", id);
+          if (!document.hidden) toast(`Couldn't post to Discord: ${esc(e)}`, 10000);
+        }
+      }
+    } while (discordAgain);
+  } finally { discordBusy = false; }
+}
+
 // ------------------------------------------------------------- boot
 
 async function boot() {
@@ -2631,6 +2716,8 @@ async function boot() {
   // While tucked away in the tray, keep the status but draw nothing.
   listen("status", (e) => { state.status = e.payload; if (!document.hidden) { renderPill(); updateDashboardLive(); } });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) { renderPill(); updateDashboardLive(); } });
+  listen("discord-pending", () => drainDiscord());
+  drainDiscord();
   // THE FINALS closed while we were in the tray: open its last game.
   listen("open-game", (e) => { location.hash = `#/game/${encodeURIComponent(e.payload)}`; });
   // Exporting a game as one video: progress on its button, then a toast.
@@ -2661,11 +2748,13 @@ async function boot() {
     const id = e.payload;
     toast(`Game report ready. <a class="btn small primary" href="#/game/${encodeURIComponent(id)}">View</a>`, 15000);
     if ($("#dash-games")) loadGames();
+    refreshRanked();
   });
   // Post-match work finished (deaths lined up, map art saved).
   listen("session-updated", async (e) => {
     const id = e.payload;
     if ($("#dash-games")) loadGames();
+    refreshRanked();
     const r = state.report;
     if (r && r.view.session.id === id && location.hash.includes(encodeURIComponent(id))) {
       let v; try { v = await invoke("get_session", { id }); } catch { return; }
@@ -2681,6 +2770,7 @@ var MockBackend = (() => {
   const now = Date.now();
   const mockListeners = {};
   let mockMic = null;
+  const mockPosted = new Set();
   const mkEv = (id, t, kind, status, detail, source = "killfeed", extra = {}) => ({ id, t_ms: t, kind, status, detail, source, confidence: 0.8, range_start_ms: null, user_locked: false, ...extra });
   const s0 = now - 3 * 3600e3;
   const st = (e, d, a, r, cal, cash) => ({ elims: e, deaths: d, assists: a, revives: r, combat: cal ? 3120 : null, support: cal ? 900 : null, objective: cal ? 1500 : null, team_cash: cash, calibrated: cal, ocr_elims: e, ocr_deaths: d, scoreboard_reads: cal ? 2 : 0 });
@@ -2768,6 +2858,10 @@ var MockBackend = (() => {
           return null;
         }
         case "list_sessions": return summaries;
+        case "post_discord": mockPosted.add(window.__mockView?.session?.id || "x"); return null;
+        case "test_discord": if (!/^https:\/\/discord(app)?\.com\/api\/webhooks\//.test(args.webhook || "")) throw "That isn't a Discord webhook address."; return null;
+        case "discord_take_pending": return [];
+        case "discord_posted": return (args.ids || []).filter((i) => mockPosted.has(i));
         case "save_report_png": return "/home/you/Videos/Finals Replay/exports/report.png";
         case "delete_footage": { const x = summaries.find((v) => v.id === args.id); if (x) { x.footage_deleted = true; x.footage_deleted_by_user = true; x.footage_bytes = 0; } return null; }
         case "delete_session": { const i = summaries.findIndex((v) => v.id === args.id); if (i >= 0) summaries.splice(i, 1); return null; }

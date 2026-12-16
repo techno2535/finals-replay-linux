@@ -98,6 +98,9 @@ pub enum EngineEvent {
     GameClosed,
     /// The list of clips changed (one was saved).
     ClipsChanged,
+    /// A ranked game's report is final and waits in the Discord ledger: the
+    /// window draws its picture and posts it.
+    DiscordPending,
 }
 
 #[derive(Clone)]
@@ -186,6 +189,9 @@ struct Engine {
     post_tx: Sender<(String, PostOutcome)>,
     last_post_check: Instant,
     post_attempts: std::collections::HashMap<String, u32>,
+    /// Ranked games to post to Discord once their report is final.
+    discord_wait: Vec<DiscordWait>,
+    last_discord_check: Instant,
     /// Chunks started so far (a clip can reach the one still being written),
     /// and where a clip's thread reports back.
     #[cfg(target_os = "linux")]
@@ -198,6 +204,20 @@ struct ClipState {
     tx: Sender<crate::clips::Done>,
     rx: Receiver<crate::clips::Done>,
 }
+
+/// A ranked game whose picture goes to Discord once its report stops
+/// changing: after its post-match work (`done_at`), a settling pause for the
+/// results screens and menu RS reading that complete the RS, and the RS being
+/// known (or a limit passing).
+struct DiscordWait {
+    id: String,
+    done_at: Option<Instant>,
+}
+
+/// Quiet time after post-match work before a game is posted.
+const DISCORD_SETTLE: Duration = Duration::from_secs(5);
+/// Post anyway this long after post-match work, RS read or not.
+const DISCORD_GIVE_UP: Duration = Duration::from_secs(5 * 60);
 
 enum PostOutcome {
     Updated,
@@ -281,6 +301,8 @@ impl Engine {
             post_tx,
             last_post_check: Instant::now(),
             post_attempts: Default::default(),
+            discord_wait: Vec::new(),
+            last_discord_check: Instant::now(),
             #[cfg(target_os = "linux")]
             clips: {
                 let (tx, rx) = unbounded();
@@ -304,10 +326,17 @@ impl Engine {
             log::info!("report {id} rebuilt with the current logic");
         }
         // Re-check ranked games with the current cross-checks.
-        for id in e.store.heal_ranked() {
-            log::info!("ranked: healed RS for {id}");
-        }
+        e.heal_ranked_notify();
         e
+    }
+
+    /// Re-check ranked games and tell the window about each report whose RS
+    /// changed, so open reports and the ranked views redraw.
+    fn heal_ranked_notify(&mut self) {
+        for id in self.store.heal_ranked() {
+            log::info!("ranked: healed RS for {id}");
+            (self.on_event)(EngineEvent::SessionUpdated(id));
+        }
     }
 
     fn err(&mut self, msg: impl Into<String>) {
@@ -400,6 +429,7 @@ impl Engine {
                 self.publish_status();
             }
             self.post_match_work();
+            self.discord_tick();
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -585,9 +615,7 @@ impl Engine {
         // previous ranked game's RS afterwards. Heal right away.
         if let Signal::MenuRs { t, within } = &s {
             self.store.add_menu_rs(*t, *within);
-            for id in self.store.heal_ranked() {
-                log::info!("ranked: healed RS for {id}");
-            }
+            self.heal_ranked_notify();
         }
         // The final result tab opened after the report was saved: its team
         // seeds belong to that game. The (own-team only) bracket and lobby
@@ -794,12 +822,67 @@ impl Engine {
         }
         if crate::ranked::is_ranked(&s) {
             self.store.mark_coverage(now);
-            for id in self.store.heal_ranked() {
-                log::info!("ranked: healed RS for {id}");
+            self.heal_ranked_notify();
+            if self.discord_wanted() && !crate::discord::is_posted(&s.id) {
+                self.discord_wait.push(DiscordWait { id: s.id.clone(), done_at: None });
             }
         }
         self.enforce_retention();
         self.publish_status();
+    }
+
+    fn discord_wanted(&self) -> bool {
+        self.settings.discord_auto && !self.settings.discord_webhook.trim().is_empty()
+    }
+
+    /// A game's post-match work has ended: start the settling pause before it
+    /// goes to Discord.
+    fn discord_post_done(&mut self, id: &str) {
+        if let Some(w) = self.discord_wait.iter_mut().find(|w| w.id == id) {
+            w.done_at.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Hand settled games to the window (which draws the picture and posts
+    /// it) through the ledger, which survives a restart. Never during a game.
+    fn discord_tick(&mut self) {
+        if self.discord_wait.is_empty() || self.manager.session.is_some() || self.last_discord_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_discord_check = Instant::now();
+        if !self.discord_wanted() {
+            self.discord_wait.clear();
+            return;
+        }
+        let mut ready = false;
+        let mut i = 0;
+        while i < self.discord_wait.len() {
+            let Some(done) = self.discord_wait[i].done_at else {
+                i += 1;
+                continue;
+            };
+            let id = self.discord_wait[i].id.clone();
+            let since = done.elapsed();
+            let rs_known = self.store.load_session(&id).ok().map(|s| s.ranked.as_ref().is_some_and(|r| r.total.is_some()));
+            let go = match rs_known {
+                // The report is gone.
+                None => {
+                    self.discord_wait.remove(i);
+                    continue;
+                }
+                Some(known) => since >= DISCORD_GIVE_UP || (since >= DISCORD_SETTLE && known),
+            };
+            if go {
+                self.discord_wait.remove(i);
+                crate::discord::add_pending(&id);
+                ready = true;
+            } else {
+                i += 1;
+            }
+        }
+        if ready {
+            (self.on_event)(EngineEvent::DiscordPending);
+        }
     }
 
     /// Post-match work (deaths lined up with the footage, map art): one report
@@ -808,12 +891,18 @@ impl Engine {
     fn post_match_work(&mut self) {
         while let Ok((id, out)) = self.post_rx.try_recv() {
             match out {
-                PostOutcome::Updated => (self.on_event)(EngineEvent::SessionUpdated(id)),
-                PostOutcome::Unchanged => {}
+                PostOutcome::Updated => {
+                    self.discord_post_done(&id);
+                    (self.on_event)(EngineEvent::SessionUpdated(id));
+                }
+                PostOutcome::Unchanged => self.discord_post_done(&id),
                 PostOutcome::Retry => {
                     let n = self.post_attempts.entry(id.clone()).or_insert(0);
                     *n += 1;
-                    if *n < 300 && !self.post_queue.contains(&id) {
+                    if *n >= 300 {
+                        // Giving up on it: the report is as final as it gets.
+                        self.discord_post_done(&id);
+                    } else if !self.post_queue.contains(&id) {
                         self.post_queue.push_back(id);
                     }
                 }

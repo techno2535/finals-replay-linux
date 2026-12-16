@@ -908,6 +908,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",
+ "ureq",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",

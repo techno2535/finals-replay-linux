@@ -131,6 +131,15 @@ pub struct Settings {
     /// Command the clip key runs when no match is being recorded; empty for none.
     #[serde(default)]
     pub clip_fallback: String,
+    // PORT: the two Discord fields are Linux-port additions (see `discord.rs`).
+    /// Discord webhook the report picture is posted to; empty for off. A
+    /// secret: never logged (see `discord.rs`).
+    #[serde(default)]
+    pub discord_webhook: String,
+    /// With a webhook set: post each ranked game's picture by itself (true),
+    /// or only when asked with the report's button (false).
+    #[serde(default = "yes")]
+    pub discord_auto: bool,
 }
 
 fn default_clip_key() -> String {
@@ -205,6 +214,8 @@ impl Default for Settings {
             clip_seconds: DEFAULT_CLIP_SECONDS,
             clip_key: default_clip_key(),
             clip_fallback: String::new(),
+            discord_webhook: String::new(),
+            discord_auto: true,
         }
     }
 }
@@ -267,6 +278,7 @@ impl Settings {
             self.capture_engine = CaptureEngine::Hardware;
             self.engine_default = ENGINE_DEFAULT;
         }
+        self.discord_webhook = self.discord_webhook.trim().to_string();
         self.lead_in_s = if self.lead_in_s.is_finite() { self.lead_in_s.clamp(0.0, 30.0) } else { 5.0 };
         // v0.1 defaulted to "Discovery.exe", but the game runs as Discovery-d.exe.
         if self.game_process.trim().is_empty() || self.game_process.trim().eq_ignore_ascii_case("Discovery.exe") {
@@ -384,5 +396,17 @@ mod tests {
         let s = Settings { record_modes: vec!["World Tour".into(), "Cashout".into(), "Ranked".into()], ..Settings::default() }.sanitized();
         assert_eq!(s.record_modes, vec!["Cashout", "Ranked"]);
         assert!(crate::settings::GAME_MODES.contains(&"Cashout") && !crate::settings::GAME_MODES.contains(&"World Tour"));
+    }
+
+    /// Settings saved before the Discord options existed load with them off
+    /// (no webhook) and automatic posting chosen.
+    #[test]
+    fn old_settings_load_without_discord() {
+        let s: Settings = serde_json::from_str(r#"{"player_name":"x"}"#).unwrap();
+        assert!(s.discord_webhook.is_empty() && s.discord_auto);
+        let s: Settings = serde_json::from_str(r#"{"discord_webhook":"  https://discord.com/api/webhooks/1/x ","discord_auto":false}"#).unwrap();
+        let s = s.sanitized();
+        assert_eq!(s.discord_webhook, "https://discord.com/api/webhooks/1/x");
+        assert!(!s.discord_auto);
     }
 }

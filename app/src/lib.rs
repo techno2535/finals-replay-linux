@@ -52,6 +52,7 @@ pub mod clock;
 pub mod clock;
 pub mod detector;
 pub mod diagnostics;
+pub mod discord;
 pub mod encoder;
 pub mod encoder_hw;
 pub mod health;
