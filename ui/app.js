@@ -234,6 +234,20 @@ function seedPanel(s) {
     <table class="stats compact seeds"><thead><tr><th>Seed</th><th style="text-align:left">Team</th><th>Team RS</th></tr></thead><tbody>${rows}</tbody></table>
     ${guess ? `<div class="note" style="margin-top:6px">* Worked out from the RS order; the game only shows a seed once a team is done.</div>` : ""}</div>`;
 }
+// Pre-game "RS REWARDS" table: base change by finish, before the performance
+// bonus. A ranked game shows it from the start, with dashes until it's read.
+// A report passes its own table and finish, which marks that row; a game whose
+// table was never read shows nothing there.
+function rsTable(g, place = null) {
+  const t = g.rs_table || [];
+  if (!t.length && !/rank/i.test(g.mode || "")) return "";
+  const cells = [["1st", 0], ["2nd", 1], ["3rd", 2], ["4th", 3], ["5th–6th", 4], ["7th–8th", 6]].map(([n, i]) => {
+    const v = t[i];
+    const mine = place != null && place > i && place <= i + (i < 4 ? 1 : 2);
+    return `<div class="${mine ? "you" : ""}"${mine ? ' title="Your finish"' : ""}><span>${n}</span><b class="${v == null ? "" : v >= 0 ? "up" : "down"}">${v == null ? "—" : signed(v)}</b></div>`;
+  }).join("");
+  return `<div class="rs-table"><div class="note">RS by finish, before performance bonus${t.length ? "" : " · not read yet"}</div><div class="rs-cells">${cells}</div></div>`;
+}
 function resultBadge(s, live) {
   if (live) return `<span class="badge live">In progress</span>`;
   const p = s.ranked?.placement;
@@ -587,6 +601,7 @@ function updateDashboardLive() {
           <div class="statline"><span class="e"><b>${m.stats.elims}</b>E</span><span class="d"><b>${m.stats.deaths}</b>D</span><span><b>${m.stats.assists}</b>A</span><span><b>${m.stats.revives}</b>R</span></div>
           <div class="note" style="margin-top:4px">${m.stats.team_cash != null ? "Team " + money(m.stats.team_cash) : ""}</div>
         </div>`).join("") || `<div class="note">Waiting for the first round to start…</div>`}</div>
+      ${rsTable(live)}
       ${(live.team_seeds || []).filter((t) => t.seed != null).length > 1 ? `<div class="note" style="margin-top:8px">Seeds · ${live.team_seeds.filter((t) => t.seed != null).map((t) => `${t.inferred ? `<span title="Inferred from RS order">${t.seed}*</span>` : t.seed} ${esc(t.name.replace(/^The /, ""))}`).join(" · ")}</div>` : ""}
       ${live.recent.length ? `<div class="feed">${live.recent.map(([t, k, d]) => `<div><span class="num">${when(t).time}</span> · ${k === "elim" ? `<span style="color:var(--elim)">Elim</span>` : k === "death" ? `<span style="color:var(--death)">Death</span>` : k === "clip" ? "Clip" : "Bookmark"}${d && k !== "clip" ? " · " + esc(d) : ""}</div>`).join("")}</div>` : ""}
     </div>` : "";
@@ -1183,6 +1198,7 @@ function drawReport(hint) {
       </div>
     </div>
     ${s.ranked && !view.live ? rsEditor(s) : ""}
+    ${s.ranked?.table?.length ? rsTable({ rs_table: s.ranked.table }, view.live ? null : s.ranked.placement) : ""}
     <div class="tabs">
       <button class="tab ${tab === "replay" ? "active" : ""}" data-tab="replay">Replay</button>
       <button class="tab ${tab === "stats" ? "active" : ""}" data-tab="stats">Stats</button>
@@ -2784,7 +2800,7 @@ var MockBackend = (() => {
   };
   const rk = (placement, perf, table = [1200, 800, -100, -400], before = 21000) => ({ table, placement, base: table[placement - 1], perf_bonus: perf, total: table[placement - 1] + (perf || 0), rs_before: before, rs_after: perf == null ? null : before + table[placement - 1] + perf });
   const mockStart = Number(new URLSearchParams(location.search).get("rs")) || 27300;
-  session.ranked = rk(2, 45, undefined, mockStart);
+  session.ranked = rk(2, 45, [1200, 800, 370, 60, -400, -400, -730, -730], mockStart);
   // Seeds as the final tab shows them: four read, four worked out from RS.
   Object.assign(session.ranked, { seed: 2, teams: 8, team_seeds: [
     { name: "The Overdogs", seed: 1, rs: 110676 }, { name: "The Socialites", seed: 2, rs: 105135 }, { name: "The Mighty", seed: 3, rs: 102882 }, { name: "The Live Wires", seed: 4, rs: 102768 },
@@ -2810,7 +2826,7 @@ var MockBackend = (() => {
   ];
   let settings = { player_name: "", quality: "low", record_audio: true, record_mic: false, mic_device: "", mic_device_name: "", mic_volume: 100, recordings_dir: "C:\\Users\\you\\Videos\\Finals Replay", storage_cap_gb: 40, game_process: "Discovery*.exe", diagnostics: true, diagnostics_cap_gb: 3, chunk_seconds: 120, close_to_tray: true, start_with_windows: true, check_updates: true, setup_done: !new URLSearchParams(location.search).has("setup") };
   const status = { game_running: true, capturing: true, recording: true, phase: "in_match", errors: [], footage_gb: 3.4, cap_gb: 40, frames_encoded: 1000, perf: { engine: "hardware", frames: 3600, cb_avg_us: 210, cb_max_us: 1900, wait_avg_us: 0, wait_max_us: 0, queue_avg: 0.4, queue_max: 3, duplicated: 0, dropped: 0 }, engine_fallback: false, ocr_ms: 22, ocr_ok: true, player_name_missing: true, diagnostics: true, last_frame_age_ms: 30, profile_warning: null,
-    live: { id: "live", started_ms: now - 9 * 60e3, mode: "World Tour", tournament: true, matches: [{ label: "Round 1", ended: true, stats: st(3, 1, 1, 0, true, 12000) }, { label: "Round 2", ended: false, stats: st(1, 0, 0, 1, false, null) }], totals: st(4, 1, 1, 1, true, 12000), recent: [[now - 60e3, "elim", "VICTIM99"], [now - 200e3, "death", "BADGUY"]], seed: 2, team_seeds: [{ name: "The Socialites", seed: 2, rs: 105135 }] } };
+    live: { id: "live", started_ms: now - 9 * 60e3, mode: "Ranked", tournament: true, rs_table: [1353, 1045, 613, 305, -136, -136, -468, -468], matches: [{ label: "Round 1", ended: true, stats: st(3, 1, 1, 0, true, 12000) }, { label: "Round 2", ended: false, stats: st(1, 0, 0, 1, false, null) }], totals: st(4, 1, 1, 1, true, 12000), recent: [[now - 60e3, "elim", "VICTIM99"], [now - 200e3, "death", "BADGUY"]], seed: 2, team_seeds: [{ name: "The Socialites", seed: 2, rs: 105135 }] } };
   return {
     invoke: async (cmd, args) => {
       switch (cmd) {

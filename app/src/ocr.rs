@@ -85,6 +85,9 @@ pub fn hud_anchor(region: &str) -> Option<[f32; 2]> {
         // while the rest of the death screen is menu-centred.
         "card" => Some([1.0, 0.5]),
         "bar" => Some([0.5, 1.0]),
+        // PORT: the pre-game RS rewards table hugs the right edge: past the
+        // menu box on an ultrawide, where "full" cuts its figures off.
+        "rewards" => Some([1.0, 0.0]),
         _ => None,
     }
 }
@@ -109,22 +112,35 @@ const DEATH_GATE_MS: i64 = 5_000;
 /// Decides when the death card and bar are worth an OCR pass: only right after
 /// the ordinary reads saw death-screen text. Outside a death they'd cost two
 /// reads a second for nothing.
-pub struct DeathGate(i64);
+///
+/// PORT: the RS rewards table waits the same way for its header, which the
+/// killfeed read sees (`rewards_until`).
+pub struct DeathGate(i64, i64);
+
+/// How long the "RS REWARDS" header keeps the table's own read going.
+const REWARDS_GATE_MS: i64 = 3_000;
 
 impl DeathGate {
     pub fn new() -> Self {
-        Self(i64::MIN / 2)
+        Self(i64::MIN / 2, i64::MIN / 2)
     }
 
     /// Whether this region should be read at `t`.
     pub fn allows(&self, name: &str, t: i64) -> bool {
-        !matches!(name, "card" | "bar") || t < self.0
+        match name {
+            "card" | "bar" => t < self.0,
+            "rewards" => t < self.1,
+            _ => true,
+        }
     }
 
     /// Note what a read of `name` found.
     pub fn note(&mut self, prof: &crate::hud::HudProfile, name: &str, t: i64, lines: &[OcrLine]) {
         if matches!(name, "center" | "full") && lines.iter().any(|l| crate::hud::any_match(&prof.death_screen, &l.text)) {
             self.0 = t + DEATH_GATE_MS;
+        }
+        if name == "killfeed" && crate::detector::rewards_header(lines).is_some() {
+            self.1 = t + REWARDS_GATE_MS;
         }
     }
 }
@@ -500,7 +516,7 @@ pub fn recognize_region(ocr: &Ocr, prof: &crate::hud::HudProfile, name: &str, r:
     let rect = if name.starts_with("sb_") { [board.left(r.rect[0]).max(0.0), r.rect[1], r.rect[2], r.rect[3]] } else { r.rect };
     // The death screen's pinned parts are read on their own only where they
     // lie outside the menu box's mapping (non-16:9 frames).
-    if matches!(name, "card" | "bar") && !hud_moves(img, rect, hud_anchor(name)) {
+    if matches!(name, "card" | "bar" | "rewards") && !hud_moves(img, rect, hud_anchor(name)) {
         return Ok(Vec::new());
     }
     let crop = hud_crop(img, rect, r.scale, hud_anchor(name));
@@ -1332,6 +1348,20 @@ mod layout_tests {
         g.note(&prof, "center", 2_000, &[line("RESPAWN AVAILABLE IN 12")]);
         assert!(g.allows("card", 2_000) && g.allows("bar", 6_000));
         assert!(!g.allows("card", 7_100));
+    }
+
+    /// The RS rewards table is only read while its header is on screen.
+    #[test]
+    fn the_rewards_table_waits_for_its_header() {
+        let prof = crate::hud::HudProfile::default_profile();
+        let line = |t: &str, x: f32| OcrLine::from_words(t.split(' ').map(|w| OcrWord { text: w.into(), x, y: 0.153, w: 0.03, h: 0.02, rgb: None }).collect());
+        let mut g = DeathGate::new();
+        assert!(!g.allows("rewards", 1_000));
+        // The menu's own rewards text, on the left, isn't it.
+        g.note(&prof, "killfeed", 1_000, &[line("VIEW REWARDS", 0.06)]);
+        assert!(!g.allows("rewards", 1_000));
+        g.note(&prof, "killfeed", 2_000, &[line("RS REWARDS", 0.89)]);
+        assert!(g.allows("rewards", 2_000) && !g.allows("rewards", 5_100) && !g.allows("card", 2_000));
     }
 
     /// A 1440p 16:9 frame is the reference, shrunk.

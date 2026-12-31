@@ -43,6 +43,9 @@ pub struct LiveSession {
     pub seed: Option<u32>,
     /// Every team's seed and RS read so far.
     pub team_seeds: Vec<crate::seeds::TeamSeed>,
+    /// PORT: base RS change by final placement from the pre-game screen (index
+    /// 0 = 1st), before any performance bonus.
+    pub rs_table: Vec<Option<i32>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1073,6 +1076,7 @@ impl Engine {
                 recent,
                 seed: c.ranked.as_ref().and_then(|r| r.seed),
                 team_seeds: c.ranked.as_ref().map(|r| r.team_seeds.clone()).unwrap_or_default(),
+                rs_table: c.ranked.as_ref().map(|r| r.table.clone()).unwrap_or_default(),
             }
         });
         let frames = self.shared.frames_encoded.load(Ordering::Relaxed);

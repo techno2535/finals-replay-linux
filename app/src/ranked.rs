@@ -245,10 +245,33 @@ impl Ranked {
         // The RS update's finishing-position figure names the placement when
         // only one row of the table has it (5th-6th and 7th-8th share one).
         let from_base = self.base_read.and_then(|b| (1..=self.table.len() as u32).find(|&p| self.table_base(p) == Some(b)));
-        let read_place = self.placement_standing.or(self.placement_read).or(from_base);
-        let mut place = read_place;
-        let mut base = place.and_then(|p| self.table_base(p)).or(self.base_read);
+        // PORT: a results screen that reads 7th or 8th is right (the misread
+        // goes the other way, "7TH" as "6TH"), so it beats a standing worked
+        // out from the last board, which can be a cash-out behind (2026-12-15).
+        let read_place = self.placement_read.filter(|&p| p >= 7).or(self.placement_standing).or(self.placement_read).or(from_base);
         let start = self.start();
+        // PORT: the results' own figure and the table are two readings of the
+        // same number, and the placement is the weakest read (7th often reads
+        // as "6TH"): the row that carries the figure names the placement.
+        let row = read_place.and_then(|p| self.table_base(p));
+        let differs = |t: i32| self.base_read.is_some_and(|b| (t.abs() - b.abs()).abs() > RS_ROUNDING);
+        let (mut read_place, mut trust_table) = (read_place, true);
+        if let Some((t, b)) = row.filter(|&t| differs(t)).zip(self.base_read) {
+            let find = |v: i32| (1..=self.table.len() as u32).find(|&p| self.table_base(p) == Some(v));
+            if let Some(p) = find(b).or_else(|| find(-b).filter(|_| b > 0)) {
+                read_place = Some(p);
+            } else {
+                // No row has it, so one of the two was misread: the results
+                // stand, as without a table, unless only the table's row fits
+                // the RS after.
+                let after = [self.rs_after_manual, self.rs_after_next, self.rs_after_read];
+                let fits = |v: i32| start.is_some_and(|s| after.iter().flatten().any(|e| plausible(e - s - v)));
+                trust_table = fits(t) && !fits(b) && !fits(-b);
+            }
+        }
+        let mut place = read_place;
+        let base_of = |r: &Self, p: Option<u32>| p.and_then(|p| r.table_base(p)).filter(|_| trust_table).or(r.base_read);
+        let mut base = base_of(self, place);
         let mut sign_note = None;
         // "After" readings, most trusted first; the next game's pre-game RS is
         // static, the post-match total may have been caught mid-tick.
@@ -277,7 +300,7 @@ impl Ranked {
         // red-washed results screen the sample can land on the background
         // (5th, 2026-12-11: -435 read as a gain from the red wash).
         if let Some(b) = self.base_read.filter(|&b| b > 0) {
-            let row = read_place.and_then(|p| self.table_base(p));
+            let row = read_place.and_then(|p| self.table_base(p)).filter(|_| trust_table);
             let perf = self.perf_read.unwrap_or(0);
             let chain_of = |static_only: bool| {
                 start.and_then(|s0| {
@@ -305,7 +328,7 @@ impl Ranked {
                 sign_note = Some(format!("Base change read as +{b}; the sign is unconfirmed (5th-6th can gain or lose RS)"));
             }
             if flip {
-                base = place.and_then(|p| self.table_base(p)).or(self.base_read);
+                base = base_of(self, place);
             }
         }
         // The RS going in, read on screen, that fits no end with the table's
@@ -1028,6 +1051,46 @@ mod tests {
         t.add_rs_before_read(20_000);
         t.reconcile();
         assert_eq!(t.base_read, Some(-500));
+    }
+
+    /// 7th reads as "6TH PLACE" on the results (five games, 2026-12): the
+    /// table must not swap the figure read there for 6th's.
+    #[test]
+    fn a_seventh_on_the_results_beats_a_stale_standing() {
+        let place = |read, standing| {
+            let mut r = Ranked { placement_read: read, placement_standing: standing, base_read: Some(-722), perf_read: Some(0), rs_before: Some(38_070), ..Default::default() };
+            r.reconcile();
+            (r.placement, r.total)
+        };
+        assert_eq!(place(Some(7), Some(5)), (Some(7), Some(-722)));
+        assert_eq!(place(Some(6), Some(7)), (Some(7), Some(-722)));
+        assert_eq!(place(Some(6), Some(5)), (Some(5), Some(-722)));
+    }
+
+    #[test]
+    fn the_results_figure_picks_the_row_over_a_misread_placement() {
+        let t = tb(&[985, 677, 246, -68, -532, -532, -864, -864]);
+        for (read, loss) in [(-864, None), (864, None), (864, Some(false))] {
+            let mut r = Ranked { table: t.clone(), placement_read: Some(6), base_read: Some(read), base_loss: loss, perf_read: Some(20), ..Default::default() };
+            r.add_rs_before_read(30_000);
+            r.reconcile();
+            assert_eq!((r.placement, r.base, r.total, r.rs_after), (Some(7), Some(-864), Some(-844), Some(29_156)), "{read} {loss:?}");
+        }
+    }
+
+    /// A figure no row has: the results stand, unless the RS after says the
+    /// table's row.
+    #[test]
+    fn a_misread_table_row_does_not_replace_the_results() {
+        let t = tb(&[985, 677, 216, -68, -532, -532, -864, -864]);
+        let mut r = Ranked { table: t.clone(), placement_read: Some(3), base_read: Some(246), perf_read: Some(30), ..Default::default() };
+        r.add_rs_before_read(30_000);
+        r.reconcile();
+        assert_eq!((r.placement, r.base, r.total), (Some(3), Some(246), Some(276)));
+        let mut q = Ranked { table: t, placement_read: Some(2), base_read: Some(6_770), rs_after_next: Some(30_700), ..Default::default() };
+        q.add_rs_before_read(30_000);
+        q.reconcile();
+        assert_eq!((q.base, q.total, q.perf_bonus), (Some(677), Some(700), Some(23)));
     }
 
     #[test]

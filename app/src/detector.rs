@@ -102,6 +102,9 @@ pub struct Detector {
     last_full: Option<(i64, Vec<OcrLine>)>,
     last_player_rs: (i32, i64),
     last_table_t: i64,
+    /// PORT: the RS table's values as its own crop read them: (values, times
+    /// read, last read at).
+    table_reads: Vec<(Vec<i32>, u32, i64)>,
     last_place_t: i64,
     last_menu_rs: (i32, i64),
     last_mode: (String, i64),
@@ -177,6 +180,7 @@ impl Detector {
             last_full: None,
             last_player_rs: (0, i64::MIN / 2),
             last_table_t: i64::MIN / 2,
+            table_reads: Vec::new(),
             last_place_t: i64::MIN / 2,
             last_menu_rs: (0, i64::MIN / 2),
             last_mode: (String::new(), i64::MIN / 2),
@@ -369,6 +373,9 @@ impl Detector {
 
         if matches!(region, "full" | "top") {
             self.detect_ranked_screens(t, &lines, &mut out);
+        }
+        if region == "rewards" {
+            self.detect_rewards_table(t, &lines, true, &mut out);
         }
         if matches!(region, "full" | "center") {
             self.detect_seeds(t, &lines, &mut out);
@@ -1061,6 +1068,55 @@ impl Detector {
         out.push(Signal::TeamSeeds { t, reads });
     }
 
+    /// The pre-game RS table: values under the "RS REWARDS" header, top to
+    /// bottom. PORT: its own crop (`own_crop`, "rewards") is read several times
+    /// while the table is up, so there the same values must come twice (four
+    /// times with a row missing) before they count.
+    fn detect_rewards_table(&mut self, t: i64, lines: &[OcrLine], own_crop: bool, out: &mut Vec<Signal>) {
+        let Some((hx, hy)) = rewards_header(lines) else { return };
+        let mut vals: Vec<(f32, i32)> = lines
+            .iter()
+            .filter(|l| l.cy() > hy + 0.01 && l.cy() < hy + 0.32 && l.words.first().map(|w| w.x > hx - 0.05).unwrap_or(false))
+            .filter_map(|l| signed_rs(&l.text).map(|v| (l.cy(), v)))
+            .collect();
+        vals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let v: Vec<i32> = vals.into_iter().map(|x| x.1).collect();
+        // 1, 2, 3, 4, 5-6, 7-8: descending, gains then losses.
+        let ok = (5..=6).contains(&v.len()) && v.windows(2).all(|w| w[0] > w[1]) && v[0] > 0 && v[v.len() - 1] < 0;
+        if !ok || t - self.last_table_t <= 60_000 {
+            return;
+        }
+        if own_crop {
+            // Counted per reading, so one misread in between costs nothing.
+            self.table_reads.retain(|(_, _, seen)| t - seen < 60_000);
+            let n = match self.table_reads.iter_mut().find(|(x, _, _)| *x == v) {
+                Some(r) => {
+                    r.1 += 1;
+                    r.2 = t;
+                    r.1
+                }
+                None => {
+                    self.table_reads.push((v.clone(), 1, t));
+                    1
+                }
+            };
+            if n < if v.len() == 6 { 2 } else { 4 } {
+                return;
+            }
+            self.table_reads.clear();
+        }
+        let rows = table_rows(&v);
+        let table = vec![rows[0], rows[1], rows[2], rows[3], rows[4], rows[4], rows[5], rows[5]];
+        let skill = lines.iter().find_map(|l| {
+            let n: String = l.text.chars().filter(|c| c.is_alphanumeric()).collect();
+            let i = n.find("RAN")?;
+            let rest = &n[i + 3..];
+            ["WIDE", "NARROW", "MEDIUM", "BALANCED"].iter().find(|k| rest.contains(*k)).map(|k| title_case(k))
+        });
+        out.push(Signal::RankedTable { t, table, skill });
+        self.last_table_t = t;
+    }
+
     /// Ranked screens: the round-intro RS table, the final placement, and the
     /// menu's rank-score readout.
     fn detect_ranked_screens(&mut self, t: i64, lines: &[OcrLine], out: &mut Vec<Signal>) {
@@ -1080,32 +1136,7 @@ impl Detector {
                 self.last_place_t = t;
             }
         }
-        // RS table: values under the "RS REWARDS" header, top to bottom.
-        if let Some(h) = lines.iter().find(|l| l.text.contains("REWARDS") && l.words.first().map(|w| w.x > 0.6).unwrap_or(false)) {
-            let hx = h.words.first().unwrap().x;
-            let hy = h.cy();
-            let mut vals: Vec<(f32, i32)> = lines
-                .iter()
-                .filter(|l| l.cy() > hy + 0.01 && l.cy() < hy + 0.32 && l.words.first().map(|w| w.x > hx - 0.05).unwrap_or(false))
-                .filter_map(|l| signed_rs(&l.text).map(|v| (l.cy(), v)))
-                .collect();
-            vals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-            let v: Vec<i32> = vals.into_iter().map(|x| x.1).collect();
-            // 1, 2, 3, 4, 5-6, 7-8: descending, gains then losses.
-            let ok = (5..=6).contains(&v.len()) && v.windows(2).all(|w| w[0] > w[1]) && v[0] > 0 && v[v.len() - 1] < 0;
-            if ok && t - self.last_table_t > 60_000 {
-                let rows = table_rows(&v);
-                let table = vec![rows[0], rows[1], rows[2], rows[3], rows[4], rows[4], rows[5], rows[5]];
-                let skill = lines.iter().find_map(|l| {
-                    let n: String = l.text.chars().filter(|c| c.is_alphanumeric()).collect();
-                    let i = n.find("RAN")?;
-                    let rest = &n[i + 3..];
-                    ["WIDE", "NARROW", "MEDIUM", "BALANCED"].iter().find(|k| rest.contains(*k)).map(|k| title_case(k))
-                });
-                out.push(Signal::RankedTable { t, table, skill });
-                self.last_table_t = t;
-            }
-        }
+        self.detect_rewards_table(t, lines, false, out);
         // Won the tournament: "TOURNAMENT WINNERS" (no "1ST PLACE" line).
         if lines.iter().any(|l| tournament_winners(&l.text)) {
             if t - self.last_place_t > 60_000 {
@@ -1844,6 +1875,12 @@ const RS_PANEL_GAP_MS: i64 = 30_000;
 const PANEL_HEADING_DX: f32 = 0.236;
 const PANEL_HEADING_DY: f32 = 0.073;
 const PANEL_HEADING_W: f32 = 0.135;
+
+/// The "RS REWARDS" header over the pre-game table's figures, on the right of
+/// the screen: its left edge and centre height.
+pub fn rewards_header(lines: &[OcrLine]) -> Option<(f32, f32)> {
+    lines.iter().find(|l| l.text.to_uppercase().contains("REWARDS") && l.words.first().is_some_and(|w| w.x > 0.6)).map(|l| (l.words[0].x, l.cy()))
+}
 
 /// The ranked table's six rows (1st, 2nd, 3rd, 4th, 5th-6th, 7th-8th) from
 /// the values read, top to bottom. With one missing, the spacing says where:
@@ -2921,6 +2958,34 @@ mod tests {
     fn ranked_table_values_as_ocr_reads_them() {
         let v: Vec<Option<i32>> = ["+1,002B", "+672 RS", "-112B", ".547RS", "-BRS", "+316 RS", "RS"].iter().map(|s| signed_rs(s)).collect();
         assert_eq!(v, vec![Some(1_002), Some(672), Some(-112), Some(-547), Some(-8), Some(316), None]);
+    }
+
+    /// Real case (ranked, 2026-12-27, 3440x1440), read from the table's own crop.
+    #[test]
+    fn the_rewards_crop_gives_the_table_once_two_reads_agree() {
+        let frame = |t: i64, vals: &[&str]| {
+            let mut l = vec![line(vec![w("PLACE", 0.784, 0.151, 0.03)]), line(vec![w("RS", 0.891, 0.153, 0.01), w("REWARDS", 0.905, 0.153, 0.04)])];
+            for (i, v) in vals.iter().enumerate() {
+                l.push(line(vec![w(v, 0.9, 0.189 + 0.039 * i as f32, 0.03), w("RS", 0.935, 0.189 + 0.039 * i as f32, 0.01)]));
+            }
+            obs(t, "rewards", l)
+        };
+        let good = ["+1,353", "+1,045", "+613", "+305", "-136", "-468"];
+        let tables = |s: Vec<Signal>| s.into_iter().filter_map(|x| if let Signal::RankedTable { table, .. } = x { Some(table) } else { None }).collect::<Vec<_>>();
+        let mut d = det();
+        assert!(tables(d.feed(&frame(1_000, &good))).is_empty());
+        // A misread in between doesn't count, or start the count again.
+        assert!(tables(d.feed(&frame(1_700, &["+1,353", "+1,045", "+613", "+30", "-136", "-468"]))).is_empty());
+        assert_eq!(tables(d.feed(&frame(2_400, &good))), vec![[1_353, 1_045, 613, 305, -136, -136, -468, -468].map(Some).to_vec()]);
+        // Once per showing.
+        assert!(tables(d.feed(&frame(3_100, &good))).is_empty());
+        // A row short takes four reads.
+        let mut d = det();
+        let short = ["+985", "+677", "+246", "-532", "-864"];
+        for i in 0..3 {
+            assert!(tables(d.feed(&frame(1_000 + i * 700, &short))).is_empty());
+        }
+        assert_eq!(tables(d.feed(&frame(3_100, &short))).len(), 1);
     }
 
     #[test]
